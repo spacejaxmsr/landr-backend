@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const { Client, GatewayIntentBits, EmbedBuilder } = require('discord.js');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -8,8 +9,33 @@ app.use(cors());
 app.use(express.json());
 
 // =========================================================================
+// DISCORD BOT BAŞLATICI (0 TL 7/24 BOT)
+// =========================================================================
+const discordClient = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.DirectMessages
+  ]
+});
+
+discordClient.once('ready', () => {
+  console.log(`🤖 Landr Discord Botu aktif edildi: ${discordClient.user.tag}`);
+});
+
+// Render.com'daki Environment Variables içerisindeki Token ile giriş yap
+const DISCORD_BOT_TOKEN = process.env.DISCORD_BOT_TOKEN;
+if (DISCORD_BOT_TOKEN) {
+  discordClient.login(DISCORD_BOT_TOKEN).catch(err => {
+    console.error('⚠️ [DISCORD BOT GİRİŞ HATASI]:', err.message);
+  });
+} else {
+  console.warn('⚠️ DISCORD_BOT_TOKEN ortam değişkeni tanımlı değil!');
+}
+
+// =========================================================================
 // GEÇİCİ VERİ TABANI (Prototip & Canlı Test İçin)
-// İleride doğrudan Supabase / PostgreSQL'e bağlanacak
 // =========================================================================
 
 let parcels = [
@@ -56,14 +82,18 @@ let userWishlists = {};
 // API ENDPOINTLERİ
 // =========================================================================
 
-// 1. Sağlık Kontrolü (Sunucu Ayakta mı?)
+// 1. Sağlık Kontrolü
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', service: 'Landr Core API v1.0', timestamp: new Date() });
+  res.json({
+    status: 'ok',
+    service: 'Landr Core API & Discord Bot v1.0',
+    botOnline: discordClient.isReady(),
+    timestamp: new Date()
+  });
 });
 
 // 2. HUD İlanları Listeleme
 app.get('/api/parcels', (req, res) => {
-  // İleride filtreleme (min_prims, max_price vb.) burada yapılacak
   res.json({
     success: true,
     total: parcels.length,
@@ -80,51 +110,100 @@ app.get('/api/parcels/:id', (req, res) => {
   res.json({ success: true, data: parcel });
 });
 
-// 4. Discord Bildirimi (Contact Agent / Lead Generation)
+// 4. Discord Bildirimi (Silver & Gold VIP Lead Sistemi)
 app.post('/api/inquire', async (req, res) => {
-  const { avatar_name, avatar_key, parcel_id, message, webhook_url } = req.body;
+  const {
+    avatar_name,
+    avatar_key,
+    parcel_id,
+    message,
+    plan = 'silver',              // 'silver' veya 'gold'
+    channel_id,                   // Bildirim atılacak Discord Kanal ID'si
+    landlord_discord_id,          // Gold Paket için DM atılacak kullanıcının Discord ID'si
+    webhook_url                   // Eski webhook desteği
+  } = req.body;
 
   const parcel = parcels.find(p => p.id === parseInt(parcel_id)) || parcels[0];
+  const isGold = (plan.toLowerCase() === 'gold');
 
-  console.log(`[LEAD ALERT] ${avatar_name} şu parselle ilgileniyor: ${parcel.sim_name} (Lot #${parcel.lot_number})`);
+  console.log(`[LEAD ALERT] [${plan.toUpperCase()}] ${avatar_name} -> ${parcel.sim_name} (Lot #${parcel.lot_number})`);
 
-  // Eğer gerçek bir Discord Webhook URL verilmişse Discord'a fırlat
+  let botSentStatus = { channel: false, dm: false, errors: [] };
+
+  // DISCORD BOT İLE GÖNDERİM (SILVER & GOLD)
+  if (discordClient.isReady()) {
+    // Şık Embed Mesajı Tasarımı
+    const embedColor = isGold ? 0xFFD700 : 0xC0C0C0; // Gold için Altın Sarısı, Silver için Gümüş
+    const leadEmbed = new EmbedBuilder()
+      .setColor(embedColor)
+      .setTitle(`🏡 ${isGold ? '⚡ [VIP GOLD]' : '✨ [SILVER]'} Yeni Müşteri Talebi`)
+      .setDescription(`**${avatar_name}** adlı Second Life kullanıcısı arsanızla ilgileniyor!`)
+      .addFields(
+        { name: "👤 Müşteri Avatarı", value: `\`${avatar_name}\`\n*(UUID: ${avatar_key || 'Bilinmiyor'})*`, inline: true },
+        { name: "📍 Sim / Parsel", value: `${parcel.sim_name} (Lot #${parcel.lot_number})`, inline: true },
+        { name: "📐 Boyut & Prim", value: `${parcel.size_sqm} m² • ${parcel.prims} Prim`, inline: true },
+        { name: "💰 Haftalık Kira", value: `${parcel.weekly_price} L$ (${parcel.discount_tag || 'Normal'})`, inline: true },
+        { name: "🎯 Konum (Koordinat)", value: `<${parcel.coords.x}, ${parcel.coords.y}, ${parcel.coords.z}>`, inline: true },
+        { name: "📝 Müşteri Notu", value: message || "İletişime geçmek istiyor.", inline: false }
+      )
+      .setFooter({ text: "Landr Real Estate Network • Otomatik Bildirim Sistemi" })
+      .setTimestamp();
+
+    // 1. KANALA GÖNDERME (Hem Silver Hem Gold)
+    if (channel_id) {
+      try {
+        const channel = await discordClient.channels.fetch(channel_id);
+        if (channel && channel.isTextBased()) {
+          await channel.send({ embeds: [leadEmbed] });
+          botSentStatus.channel = true;
+          console.log(`[DISCORD BOT] Kanal #${channel.name} içerisine mesaj gönderildi.`);
+        }
+      } catch (err) {
+        console.error(`[DISCORD BOT KANAL HATA]: ${err.message}`);
+        botSentStatus.errors.push(`Kanal: ${err.message}`);
+      }
+    }
+
+    // 2. ARSA SAHİBİNE ÖZEL MESAJ (DM) (Sadece Gold VIP Paket)
+    if (isGold && landlord_discord_id) {
+      try {
+        const user = await discordClient.users.fetch(landlord_discord_id);
+        if (user) {
+          await user.send({
+            content: `🔔 **VIP BİLDİRİM:** **${avatar_name}** isimli müşteri **${parcel.sim_name}** arsanız için talep bıraktı!`,
+            embeds: [leadEmbed]
+          });
+          botSentStatus.dm = true;
+          console.log(`[DISCORD BOT DM] ${user.tag} kullanıcısına DM iletildi.`);
+        }
+      } catch (err) {
+        console.error(`[DISCORD BOT DM HATA]: ${err.message}`);
+        botSentStatus.errors.push(`DM: ${err.message}`);
+      }
+    }
+  }
+
+  // Eski Webhook Desteği (Varsa yedek olarak çalışmaya devam eder)
   if (webhook_url && webhook_url.startsWith('https://discord.com/api/webhooks/')) {
     try {
-      const discordPayload = {
-        embeds: [{
-          title: "🔥 YENİ MÜŞTERİ TALEBİ (LANDR LEAD)",
-          color: 0x00FF88, // Neon yeşil
-          fields: [
-            { name: "İlgilenen Avatar", value: `**${avatar_name}**`, inline: true },
-            { name: "Sim / Parsel", value: `${parcel.sim_name} (Lot #${parcel.lot_number})`, inline: true },
-            { name: "Boyut & Prim", value: `${parcel.size_sqm}m² | ${parcel.prims} Prims`, inline: true },
-            { name: "Haftalık Kira", value: `${parcel.weekly_price} L$ (${parcel.discount_tag || 'Normal'})`, inline: true },
-            { name: "Müşteri Notu", value: message || "Yetkiliyle görüşmek istiyor.", inline: false }
-          ],
-          footer: { text: "Landr Real Estate Network • Anlık Bildirim" },
-          timestamp: new Date()
-        }]
-      };
-
       await fetch(webhook_url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(discordPayload)
+        body: JSON.stringify({ content: `[Yedek Webhook] Yeni talep: ${avatar_name}` })
       });
-      console.log("[DISCORD] Webhook başarıyla gönderildi!");
-    } catch (err) {
-      console.error("[DISCORD HATA]", err);
-    }
+    } catch (e) {}
   }
 
   res.json({
     success: true,
-    message: "Talebiniz emlakçıya ve Discord ekibine başarıyla iletildi!"
+    message: isGold 
+      ? "Talebiniz arsa sahibine Discord DM ve satış kanalına başarıyla iletildi!" 
+      : "Talebiniz satış kanalına başarıyla iletildi!",
+    delivery: botSentStatus
   });
 });
 
-// 5. Wishlist Ekleme & Paylaşma (Gift-Pay Desteği)
+// 5. Wishlist Ekleme & Paylaşma
 app.post('/api/wishlist', (req, res) => {
   const { user_avatar, parcel_id } = req.body;
   if (!userWishlists[user_avatar]) {
@@ -145,8 +224,7 @@ app.post('/api/wishlist', (req, res) => {
 // Sunucuyu Başlat
 app.listen(PORT, () => {
   console.log(`========================================`);
-  console.log(`  LANDR CORE API AYAKTA! PORT: ${PORT}`);
-  console.log(`  Health Check: http://localhost:${PORT}/api/health`);
-  console.log(`  Parcels API:  http://localhost:${PORT}/api/parcels`);
+  console.log(`  LANDR CORE API & DISCORD BOT AYAKTA!`);
+  console.log(`  Port: ${PORT}`);
   console.log(`========================================`);
 });
