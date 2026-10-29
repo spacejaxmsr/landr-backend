@@ -13,7 +13,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(cors());
-app.use(express.json({ limit: '10kb' })); // Aşırı büyük veri saldırılarını (DDoS) engellemek için payload limiti
+app.use(express.json({ limit: '10kb' }));
 
 // =========================================================================
 // DISCORD BOT INITIALIZATION
@@ -32,7 +32,26 @@ discordClient.once('ready', () => {
 });
 
 let leadHistory = [];
-const DEFAULT_CHANNEL_ID = '1565338282412478475';
+let recentChatMessages = []; // Çoklu sunuculardan yakalanan canlı sohbetler
+
+// CANLI TÜM SUNUCULARI DİNLEME (MULTI-SERVER SPY)
+discordClient.on('messageCreate', (message) => {
+  if (!message.guild) return; // DM'leri dahil etme
+
+  const entry = {
+    id: message.id,
+    server_name: message.guild.name,
+    server_id: message.guild.id,
+    channel_name: message.channel.name,
+    author: message.author.username,
+    isBot: message.author.bot,
+    content: message.content || (message.embeds[0] ? `[Embed Card: ${message.embeds[0].title || 'Lead'}]` : ''),
+    time: message.createdAt
+  };
+
+  recentChatMessages.unshift(entry);
+  if (recentChatMessages.length > 50) recentChatMessages.pop(); // Son 50 mesajı tut
+});
 
 // "Claim Lead" Buton Dinleyicisi
 discordClient.on('interactionCreate', async (interaction) => {
@@ -44,29 +63,19 @@ discordClient.on('interactionCreate', async (interaction) => {
 
     const alreadyClaimed = originalEmbed.fields.some(f => f.name === '📌 Status');
     if (alreadyClaimed) {
-      return interaction.reply({ 
-        content: '⚠️ This lead has already been claimed by another agent!', 
-        ephemeral: true 
-      });
+      return interaction.reply({ content: '⚠️ This lead has already been claimed by another agent!', ephemeral: true });
     }
 
     const claimerName = interaction.user.globalName || interaction.user.username;
 
     const updatedEmbed = EmbedBuilder.from(originalEmbed)
       .setColor(0x00FF88)
-      .addFields({ 
-        name: '📌 Status', 
-        value: `✅ **Claimed by:** <@${interaction.user.id}> (${claimerName})`, 
-        inline: false 
-      });
+      .addFields({ name: '📌 Status', value: `✅ **Claimed by:** <@${interaction.user.id}> (${claimerName})`, inline: false });
 
     const disabledRow = new ActionRowBuilder().addComponents(
       interaction.message.components[0].components.map(comp => {
         if (comp.customId === 'claim_lead') {
-          return ButtonBuilder.from(comp)
-            .setLabel(`Claimed by ${claimerName}`)
-            .setStyle(ButtonStyle.Success)
-            .setDisabled(true);
+          return ButtonBuilder.from(comp).setLabel(`Claimed by ${claimerName}`).setStyle(ButtonStyle.Success).setDisabled(true);
         }
         return ButtonBuilder.from(comp);
       })
@@ -74,7 +83,6 @@ discordClient.on('interactionCreate', async (interaction) => {
 
     await interaction.update({ embeds: [updatedEmbed], components: [disabledRow] });
     
-    // Paneldeki kaydı güncelle
     const residentField = originalEmbed.fields.find(f => f.name === '👤 Resident Name');
     let extractedAvatar = '';
     if (residentField) {
@@ -102,16 +110,40 @@ if (DISCORD_BOT_TOKEN) {
 }
 
 // =========================================================================
-// SECURITY & DDOS SHIELD (GÜVENLİK VE SALDIRI KORUMASI)
+// B2B REVENUE & ESTATE OWNER SUBSCRIPTIONS
 // =========================================================================
-const requestTracker = new Map(); // IP & Avatar bazlı hız takibi
-const blacklistedAvatars = new Set(); // Kara liste (Banlananlar)
+let subscriptions = [
+  {
+    id: 1,
+    estate_name: "Victoria Chang Estates",
+    owner_avatar: "Victoria Chang",
+    plan: "gold",
+    monthly_price_linden: 7500,
+    joined_date: "2026-10-15",
+    days_left: 17,
+    discord_channel: "1565338282412478475",
+    landlord_discord_id: "343810560787480582"
+  },
+  {
+    id: 2,
+    estate_name: "Azure Cove Islands",
+    owner_avatar: "Marcus Aurelius",
+    plan: "silver",
+    monthly_price_linden: 3000,
+    joined_date: "2026-10-20",
+    days_left: 22,
+    discord_channel: "1565338282412478475",
+    landlord_discord_id: null
+  }
+];
+
+// Güvenlik Kalkanı
+const requestTracker = new Map();
+const blacklistedAvatars = new Set();
 
 function securityShield(req, res, next) {
   const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
   const now = Date.now();
-
-  // 1. IP Hız Sınırı (1 dakikada max 15 istek)
   const ipData = requestTracker.get(ip) || { count: 0, resetTime: now + 60000 };
   if (now > ipData.resetTime) {
     ipData.count = 1;
@@ -121,127 +153,79 @@ function securityShield(req, res, next) {
   }
   requestTracker.set(ip, ipData);
 
-  if (ipData.count > 15) {
-    console.warn(`[SECURITY ALERT] Rate limit exceeded by IP: ${ip}`);
+  if (ipData.count > 25) {
     return res.status(429).json({ error: "Too many requests. DDoS protection triggered." });
   }
 
-  // 2. Kara Liste Kontrolü
   const avatar = req.body?.avatar_name || '';
   if (blacklistedAvatars.has(avatar.toLowerCase())) {
-    console.warn(`[SECURITY ALERT] Blocked blacklisted avatar: ${avatar}`);
     return res.status(403).json({ error: "Access denied. Avatar is blacklisted." });
   }
-
   next();
 }
 
-// =========================================================================
-// DATABASE & HEALTH CHECK
-// =========================================================================
 app.get('/api/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    service: 'Landr Core API & Security Shield v2.0',
-    botOnline: discordClient.isReady(),
-    timestamp: new Date()
-  });
+  res.json({ status: 'ok', service: 'Landr Core API v3.2', botOnline: discordClient.isReady() });
 });
 
 let parcels = [
-  {
-    id: 1,
-    estate_name: "Victoria Chang Estates",
-    sim_name: "Whimsical",
-    rating: "Adult",
-    lot_number: 1,
-    position: "Edge (Waterfront)",
-    size_sqm: 8128,
-    dimensions: "124 x 120",
-    prims: 682,
-    weekly_price: 623,
-    discount_tag: "10% off!",
-    rating_stars: 4.9,
-    review_count: 38,
-    coords: { x: 128, y: 128, z: 25 }
-  },
-  {
-    id: 2,
-    estate_name: "Victoria Chang Estates",
-    sim_name: "Brunswick",
-    rating: "Adult",
-    lot_number: 2,
-    position: "NE Corner",
-    size_sqm: 4080,
-    dimensions: "64 x 64",
-    prims: 1369,
-    weekly_price: 854,
-    discount_tag: "4% off!",
-    rating_stars: 5.0,
-    review_count: 14,
-    coords: { x: 64, y: 64, z: 22 }
-  }
+  { id: 1, estate_name: "Victoria Chang Estates", sim_name: "Whimsical", lot_number: 1, size_sqm: 8128, prims: 682, weekly_price: 623, discount_tag: "10% off!", coords: { x: 128, y: 128, z: 25 } },
+  { id: 2, estate_name: "Victoria Chang Estates", sim_name: "Brunswick", lot_number: 2, size_sqm: 4080, prims: 1369, weekly_price: 854, discount_tag: "4% off!", coords: { x: 64, y: 64, z: 22 } }
 ];
 
 // =========================================================================
-// ADMIN API & CANLI DISCORD CHAT OKUYUCU
+// ADMIN API
 // =========================================================================
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "landr195306";
 
-// İstatistikler & Canlı Veri
 app.get('/api/admin/stats', async (req, res) => {
-  const auth = req.headers['authorization'];
-  if (auth !== `Bearer ${ADMIN_PASSWORD}`) {
-    return res.status(401).json({ error: "Unauthorized" });
-  }
-
-  // Canlı Discord Kanal Mesajlarını Çek
-  let channelMessages = [];
-  if (discordClient.isReady()) {
-    try {
-      const channel = await discordClient.channels.fetch(DEFAULT_CHANNEL_ID);
-      if (channel && channel.isTextBased()) {
-        const fetched = await channel.messages.fetch({ limit: 12 });
-        channelMessages = fetched.map(m => ({
-          id: m.id,
-          author: m.author.username,
-          isBot: m.author.bot,
-          content: m.content || (m.embeds[0] ? `[Embed: ${m.embeds[0].title || 'Card'}]` : ''),
-          time: m.createdAt
-        }));
-      }
-    } catch (e) {
-      console.error("Chat fetch error:", e.message);
-    }
-  }
-
-  res.json({
-    botOnline: discordClient.isReady(),
-    botTag: discordClient.user?.tag || "Offline",
-    ping: discordClient.ws.ping || 0,
-    totalParcels: parcels.length,
-    totalLeads: leadHistory.length,
-    leads: [...leadHistory].reverse().slice(0, 20),
-    messages: channelMessages,
-    blacklistCount: blacklistedAvatars.size
-  });
-});
-
-// Panelden Kara Listeye Ekleme
-app.post('/api/admin/blacklist', (req, res) => {
   const auth = req.headers['authorization'];
   if (auth !== `Bearer ${ADMIN_PASSWORD}`) return res.status(401).json({ error: "Unauthorized" });
 
-  const { avatar_name } = req.body;
-  if (avatar_name) {
-    blacklistedAvatars.add(avatar_name.toLowerCase());
-    return res.json({ success: true, message: `${avatar_name} has been blacklisted!` });
-  }
-  res.status(400).json({ error: "Missing avatar_name" });
+  const totalMRR = subscriptions.reduce((sum, s) => sum + s.monthly_price_linden, 0);
+
+  // Botun bağlı olduğu sunucuların listesi
+  const connectedGuilds = discordClient.isReady() 
+    ? discordClient.guilds.cache.map(g => ({ id: g.id, name: g.name }))
+    : [];
+
+  res.json({
+    botOnline: discordClient.isReady(),
+    ping: discordClient.ws.ping || 0,
+    totalLeads: leadHistory.length,
+    leads: [...leadHistory].reverse().slice(0, 30),
+    messages: recentChatMessages,
+    servers: connectedGuilds,
+    revenue: {
+      totalMRR: totalMRR,
+      goldCount: subscriptions.filter(s => s.plan === 'gold').length,
+      silverCount: subscriptions.filter(s => s.plan === 'silver').length,
+      subscribers: subscriptions
+    }
+  });
+});
+
+app.post('/api/admin/subscribers', (req, res) => {
+  const auth = req.headers['authorization'];
+  if (auth !== `Bearer ${ADMIN_PASSWORD}`) return res.status(401).json({ error: "Unauthorized" });
+
+  const { estate_name, owner_avatar, plan, monthly_price_linden } = req.body;
+  const newSub = {
+    id: subscriptions.length + 1,
+    estate_name,
+    owner_avatar,
+    plan: plan || 'silver',
+    monthly_price_linden: parseInt(monthly_price_linden) || (plan === 'gold' ? 7500 : 3000),
+    joined_date: new Date().toISOString().split('T')[0],
+    days_left: 30,
+    discord_channel: "1565338282412478475"
+  };
+  subscriptions.push(newSub);
+  res.json({ success: true, subscriber: newSub });
 });
 
 // =========================================================================
-// ADMIN PANEL ARAYÜZÜ (CANLI CHAT & KORUMA ENTEGRELİ)
+// ADMIN DASHBOARD ARAYÜZÜ (MULTI-SERVER SPY & B2B)
 // =========================================================================
 app.get('/admin', (req, res) => {
   res.send(`
@@ -267,7 +251,7 @@ app.get('/admin', (req, res) => {
         <span class="text-3xl">🏡</span>
         <div>
           <h1 class="text-2xl font-bold bg-gradient-to-r from-yellow-400 to-amber-200 bg-clip-text text-transparent">Landr Hub</h1>
-          <p class="text-xs text-gray-400">Admin Control Panel</p>
+          <p class="text-xs text-gray-400">Master Control Center</p>
         </div>
       </div>
       <label class="block text-xs font-semibold text-gray-400 uppercase mb-2">Master Password</label>
@@ -284,98 +268,84 @@ app.get('/admin', (req, res) => {
         <span class="text-4xl">🏡</span>
         <div>
           <h1 class="text-2xl font-extrabold text-white">Landr Command Center</h1>
-          <p class="text-sm text-gray-400">Security Shield & Live Discord Spy Engine</p>
+          <p class="text-sm text-gray-400">Second Life Real Estate SaaS Engine</p>
         </div>
       </div>
-      <div class="flex items-center gap-3">
-        <span class="px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-2 bg-blue-500/20 text-blue-400 border border-blue-500/30">
-          🛡️ DDoS Shield Active
+      <div class="flex flex-wrap items-center gap-2 sm:gap-3">
+        <button onclick="toggleRevenueModal()" class="px-3.5 py-1.5 rounded-xl text-xs font-bold bg-gradient-to-r from-amber-500 to-yellow-400 text-black shadow-lg shadow-yellow-500/20 hover:scale-105 transition flex items-center gap-1.5">
+          <span>💰</span> B2B Revenue
+        </button>
+        <button onclick="toggleSpyModal()" class="px-3.5 py-1.5 rounded-xl text-xs font-bold glass text-indigo-300 border border-indigo-500/30 hover:bg-indigo-500/20 transition flex items-center gap-1.5">
+          <span>💬</span> Multi-Server Spy
+        </button>
+        <button onclick="exportCSV()" class="px-3.5 py-1.5 rounded-xl text-xs font-bold glass text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/20 transition flex items-center gap-1.5">
+          <span>📥</span> Export Leads
+        </button>
+        <span id="bot-badge" class="px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-2 bg-green-500/20 text-green-400 border border-green-500/30">
+          <span class="w-2 h-2 rounded-full bg-green-400 animate-pulse"></span> Online
         </span>
-        <span id="bot-badge" class="px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-2 bg-green-500/20 text-green-400 border border-green-500/30">
-          <span class="w-2 h-2 rounded-full bg-green-400 animate-pulse"></span>
-          Bot Online
-        </span>
-        <button onclick="logout()" class="px-4 py-1.5 glass hover:bg-red-500/20 text-gray-400 hover:text-red-400 rounded-xl text-xs font-semibold transition">Logout</button>
+        <button onclick="logout()" class="px-3 py-1.5 glass hover:bg-red-500/20 text-gray-400 hover:text-red-400 rounded-xl text-xs font-semibold transition">Logout</button>
       </div>
     </div>
 
-    <!-- KPI Kartları -->
+    <!-- KÂR & KPI KARTLARI -->
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
+      <div class="glass p-5 rounded-2xl border border-yellow-500/20">
+        <p class="text-xs font-semibold text-yellow-400 uppercase">Monthly Revenue (MRR)</p>
+        <h3 id="stat-mrr" class="text-2xl font-extrabold text-white mt-1">L$ 0</h3>
+        <p class="text-[11px] text-gray-400 mt-1">100% Net Profit (0 TL Server Cost)</p>
+      </div>
       <div class="glass p-5 rounded-2xl">
-        <p class="text-xs font-semibold text-gray-400 uppercase">Bot Latency</p>
-        <h3 id="stat-ping" class="text-2xl font-bold text-white mt-1">-- ms</h3>
-        <p class="text-[11px] text-gray-500 mt-1">Discord WebSocket</p>
+        <p class="text-xs font-semibold text-gray-400 uppercase">Subscribed Estates</p>
+        <h3 id="stat-sub-count" class="text-2xl font-bold text-white mt-1">0</h3>
+        <p class="text-[11px] text-gray-400 mt-1"><span id="stat-gold-badge" class="text-yellow-400">0 Gold</span> • <span id="stat-silver-badge" class="text-gray-300">0 Silver</span></p>
       </div>
       <div class="glass p-5 rounded-2xl">
         <p class="text-xs font-semibold text-gray-400 uppercase">Total Leads Captured</p>
-        <h3 id="stat-leads" class="text-2xl font-bold text-yellow-400 mt-1">0</h3>
-        <p class="text-[11px] text-gray-500 mt-1">Silver & Gold requests</p>
+        <h3 id="stat-leads" class="text-2xl font-bold text-blue-400 mt-1">0</h3>
+        <p class="text-[11px] text-gray-500 mt-1">Free for residents</p>
       </div>
       <div class="glass p-5 rounded-2xl">
-        <p class="text-xs font-semibold text-gray-400 uppercase">Security Blocked</p>
-        <h3 id="stat-blacklist" class="text-2xl font-bold text-red-400 mt-1">0</h3>
-        <p class="text-[11px] text-gray-500 mt-1">Banned avatars / bots</p>
-      </div>
-      <div class="glass p-5 rounded-2xl">
-        <p class="text-xs font-semibold text-gray-400 uppercase">Server Status</p>
-        <h3 class="text-2xl font-bold text-emerald-400 mt-1">7/24 Active</h3>
-        <p class="text-[11px] text-gray-500 mt-1">Cron-job pinged</p>
+        <p class="text-xs font-semibold text-gray-400 uppercase">Bot Latency & Shield</p>
+        <h3 id="stat-ping" class="text-2xl font-bold text-emerald-400 mt-1">-- ms</h3>
+        <p class="text-[11px] text-emerald-400 mt-1">DDoS Shield Active & 7/24 Live</p>
       </div>
     </div>
 
-    <!-- İKİ KOLONLU BÖLÜM: Sol (Leads), Sağ (Canlı Discord Sohbeti) -->
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-8">
-      <!-- Canlı Gelen Talepler (2 Kolon) -->
-      <div class="lg:col-span-2 glass rounded-2xl p-6">
-        <div class="flex items-center justify-between mb-4">
-          <h2 class="text-lg font-bold text-white flex items-center gap-2">
-            <span>⚡</span> In-World Leads (Second Life)
-          </h2>
-          <button onclick="loadStats()" class="text-xs text-yellow-400 hover:underline">Refresh</button>
-        </div>
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-sm">
-            <thead class="text-xs uppercase text-gray-400 border-b border-white/5">
-              <tr>
-                <th class="py-3 px-2">Time</th>
-                <th class="py-3 px-2">Avatar</th>
-                <th class="py-3 px-2">Tier</th>
-                <th class="py-3 px-2">Parcel</th>
-                <th class="py-3 px-2">Agent Status</th>
-                <th class="py-3 px-2">Action</th>
-              </tr>
-            </thead>
-            <tbody id="leads-tbody" class="divide-y divide-white/5 text-gray-300">
-              <tr><td colspan="6" class="py-6 text-center text-gray-500">No leads recorded yet.</td></tr>
-            </tbody>
-          </table>
-        </div>
+    <!-- TERTEMİZ LEADS TABLOSU -->
+    <div class="glass rounded-2xl p-6 mb-8">
+      <div class="flex items-center justify-between mb-4">
+        <h2 class="text-lg font-bold text-white flex items-center gap-2">
+          <span>⚡</span> Recent In-World Customer Leads
+        </h2>
+        <button onclick="loadStats()" class="text-xs text-yellow-400 hover:underline">Refresh Feed</button>
       </div>
-
-      <!-- CANLI DİSCORD KANAL SOHBETİ (1 Kolon) -->
-      <div class="glass rounded-2xl p-6 flex flex-col h-[480px]">
-        <div class="flex items-center justify-between mb-4 border-b border-white/5 pb-3">
-          <h2 class="text-base font-bold text-white flex items-center gap-2">
-            <span class="text-indigo-400">💬</span> Discord Channel Spy
-          </h2>
-          <span class="text-[11px] text-emerald-400 flex items-center gap-1">
-            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span> Live
-          </span>
-        </div>
-        <!-- Sohbet Akışı -->
-        <div id="discord-chat" class="flex-1 overflow-y-auto space-y-3 pr-2 text-xs">
-          <p class="text-gray-500 text-center py-8">Fetching live channel chatter...</p>
-        </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-sm">
+          <thead class="text-xs uppercase text-gray-400 border-b border-white/5">
+            <tr>
+              <th class="py-3 px-3">Time</th>
+              <th class="py-3 px-3">Avatar Name</th>
+              <th class="py-3 px-3">Package Tier</th>
+              <th class="py-3 px-3">Parcel / Sim</th>
+              <th class="py-3 px-3">Customer Note</th>
+              <th class="py-3 px-3">Agent Status</th>
+            </tr>
+          </thead>
+          <tbody id="leads-tbody" class="divide-y divide-white/5 text-gray-300">
+            <tr><td colspan="6" class="py-6 text-center text-gray-500">No leads recorded yet.</td></tr>
+          </tbody>
+        </table>
       </div>
     </div>
 
     <!-- Hızlı Test Fırlatıcı -->
     <div class="glass rounded-2xl p-6">
-      <h2 class="text-lg font-bold text-white mb-2 flex items-center gap-2">
+      <h2 class="text-lg font-bold text-white mb-1 flex items-center gap-2">
         <span>🚀</span> Manual Lead Test Dispatcher
       </h2>
-      <p class="text-xs text-gray-400 mb-4">Send a simulation lead to your Discord channel and test bot buttons directly.</p>
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-4">
+      <p class="text-xs text-gray-400 mb-4">Simulate an inquiry to verify Discord channel embeds and landlord DM notifications.</p>
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-3">
         <input type="text" id="test-avatar" placeholder="Avatar Name" value="Demo Resident" class="bg-[#12161F] border border-white/10 rounded-xl px-3 py-2 text-sm text-white">
         <select id="test-tier" class="bg-[#12161F] border border-white/10 rounded-xl px-3 py-2 text-sm text-white">
           <option value="silver">Silver Tier (Channel)</option>
@@ -387,19 +357,89 @@ app.get('/admin', (req, res) => {
     </div>
   </div>
 
+  <!-- 1. B2B REVENUE MODAL -->
+  <div id="revenue-modal" class="fixed inset-0 bg-black/80 backdrop-blur-sm hidden flex items-center justify-center p-4 z-50">
+    <div class="glass p-6 sm:p-8 rounded-3xl w-full max-w-4xl border border-yellow-500/20 max-h-[90vh] overflow-y-auto">
+      <div class="flex items-center justify-between mb-6 border-b border-white/10 pb-4">
+        <div>
+          <h2 class="text-xl font-extrabold text-white flex items-center gap-2">
+            <span>💎</span> Estate Owner Subscriptions (Landlords)
+          </h2>
+          <p class="text-xs text-gray-400">Track paid B2B packages and monthly Linden Dollar revenue</p>
+        </div>
+        <button onclick="toggleRevenueModal()" class="text-gray-400 hover:text-white text-lg">✕</button>
+      </div>
+
+      <div class="bg-white/[0.02] border border-white/10 p-4 rounded-2xl mb-6">
+        <h3 class="text-xs font-bold uppercase text-yellow-400 mb-3">+ Register Paid Estate Subscription</h3>
+        <div class="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs">
+          <input type="text" id="new-estate" placeholder="Estate/Sim Name" class="bg-[#12161F] border border-white/10 rounded-lg p-2.5 text-white">
+          <input type="text" id="new-owner" placeholder="Owner Avatar Name" class="bg-[#12161F] border border-white/10 rounded-lg p-2.5 text-white">
+          <select id="new-plan" class="bg-[#12161F] border border-white/10 rounded-lg p-2.5 text-white">
+            <option value="silver">Silver (3,000 L$/mo)</option>
+            <option value="gold">Gold VIP (7,500 L$/mo)</option>
+          </select>
+          <button onclick="addSubscriber()" class="bg-yellow-400 hover:bg-yellow-300 text-black font-bold rounded-lg p-2.5 transition">Save Subscription</button>
+        </div>
+      </div>
+
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-xs">
+          <thead class="uppercase text-gray-400 border-b border-white/10">
+            <tr>
+              <th class="py-2.5 px-2">Estate Name</th>
+              <th class="py-2.5 px-2">Owner Avatar</th>
+              <th class="py-2.5 px-2">Tier</th>
+              <th class="py-2.5 px-2">Monthly Fee</th>
+              <th class="py-2.5 px-2">Days Left</th>
+              <th class="py-2.5 px-2">Status</th>
+            </tr>
+          </thead>
+          <tbody id="subscribers-tbody" class="divide-y divide-white/5 text-gray-300"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2. MULTI-SERVER DISCORD SPY MODAL -->
+  <div id="spy-modal" class="fixed inset-0 bg-black/80 backdrop-blur-sm hidden flex items-center justify-center p-4 z-50">
+    <div class="glass p-6 sm:p-8 rounded-3xl w-full max-w-3xl border border-indigo-500/30 max-h-[85vh] flex flex-col">
+      <div class="flex items-center justify-between mb-4 border-b border-white/10 pb-4">
+        <div>
+          <h2 class="text-xl font-extrabold text-white flex items-center gap-2">
+            <span class="text-indigo-400">💬</span> Multi-Server Discord Spy
+          </h2>
+          <p class="text-xs text-gray-400">See live chatter and see exactly which Discord server each message originated from</p>
+        </div>
+        <button onclick="toggleSpyModal()" class="text-gray-400 hover:text-white text-lg">✕</button>
+      </div>
+
+      <!-- Sunucu Filtreleme Çubuğu -->
+      <div class="flex items-center justify-between mb-3 text-xs">
+        <span class="text-gray-400">Filter by Discord Server:</span>
+        <select id="server-filter" onchange="renderChat()" class="bg-[#12161F] border border-white/10 rounded-lg px-2.5 py-1 text-white">
+          <option value="ALL">🌐 All Connected Servers</option>
+        </select>
+      </div>
+
+      <!-- Sohbet Listesi -->
+      <div id="discord-chat" class="flex-1 overflow-y-auto space-y-2.5 pr-2 text-xs">
+        <p class="text-gray-500 text-center py-8">Listening to connected Discord servers...</p>
+      </div>
+    </div>
+  </div>
+
   <script>
     let token = localStorage.getItem('landr_admin_token') || '';
+    let globalLeads = [];
+    let allMessages = [];
 
-    if (token) {
-      showDashboard();
-    }
+    if (token) showDashboard();
 
     async function login() {
       const pass = document.getElementById('pass-input').value;
       try {
-        const res = await fetch('/api/admin/stats', {
-          headers: { 'Authorization': 'Bearer ' + pass }
-        });
+        const res = await fetch('/api/admin/stats', { headers: { 'Authorization': 'Bearer ' + pass } });
         if (res.ok) {
           token = pass;
           localStorage.setItem('landr_admin_token', token);
@@ -407,86 +447,146 @@ app.get('/admin', (req, res) => {
         } else {
           document.getElementById('login-err').classList.remove('hidden');
         }
-      } catch (e) {
-        alert('Connection error');
-      }
+      } catch (e) { alert('Connection error'); }
     }
 
-    function logout() {
-      localStorage.removeItem('landr_admin_token');
-      location.reload();
-    }
+    function logout() { localStorage.removeItem('landr_admin_token'); location.reload(); }
 
     function showDashboard() {
       document.getElementById('login-modal').classList.add('hidden');
       document.getElementById('dashboard').classList.remove('hidden');
       loadStats();
-      setInterval(loadStats, 4000); // 4 saniyede bir canli yenile
+      setInterval(loadStats, 4000);
     }
+
+    function toggleRevenueModal() { document.getElementById('revenue-modal').classList.toggle('hidden'); }
+    function toggleSpyModal() { document.getElementById('spy-modal').classList.toggle('hidden'); }
 
     async function loadStats() {
       try {
-        const res = await fetch('/api/admin/stats', {
-          headers: { 'Authorization': 'Bearer ' + token }
-        });
+        const res = await fetch('/api/admin/stats', { headers: { 'Authorization': 'Bearer ' + token } });
         if (!res.ok) return logout();
         const data = await res.json();
+        globalLeads = data.leads;
+        allMessages = data.messages || [];
 
         document.getElementById('stat-ping').innerText = data.ping + ' ms';
         document.getElementById('stat-leads').innerText = data.totalLeads;
-        document.getElementById('stat-blacklist').innerText = data.blacklistCount;
+        document.getElementById('stat-mrr').innerText = 'L$ ' + data.revenue.totalMRR.toLocaleString();
+        document.getElementById('stat-sub-count').innerText = data.revenue.subscribers.length + ' Estates';
+        document.getElementById('stat-gold-badge').innerText = data.revenue.goldCount + ' Gold';
+        document.getElementById('stat-silver-badge').innerText = data.revenue.silverCount + ' Silver';
+
+        // Sunucu Filtresi Seçeneklerini Doldur
+        const filterSelect = document.getElementById('server-filter');
+        if (data.servers && filterSelect.options.length <= 1) {
+          data.servers.forEach(s => {
+            const opt = document.createElement('option');
+            opt.value = s.name;
+            opt.innerText = '🏢 ' + s.name;
+            filterSelect.appendChild(opt);
+          });
+        }
+
+        // Abone Tablosu
+        const subTbody = document.getElementById('subscribers-tbody');
+        subTbody.innerHTML = data.revenue.subscribers.map(s => \`
+          <tr class="hover:bg-white/[0.02]">
+            <td class="py-3 px-2 font-bold text-white">\${s.estate_name}</td>
+            <td class="py-3 px-2 text-gray-300">\${s.owner_avatar}</td>
+            <td class="py-3 px-2">
+              <span class="px-2 py-0.5 rounded text-[10px] font-bold \${s.plan === 'gold' ? 'bg-yellow-400/20 text-yellow-300 border border-yellow-400/30' : 'bg-gray-400/20 text-gray-300'}">
+                \${s.plan.toUpperCase()}
+              </span>
+            </td>
+            <td class="py-3 px-2 font-semibold text-emerald-400">L$ \${s.monthly_price_linden.toLocaleString()} / mo</td>
+            <td class="py-3 px-2 text-gray-400">\${s.days_left} Days</td>
+            <td class="py-3 px-2"><span class="text-green-400">● Active</span></td>
+          </tr>
+        \`).join('');
 
         // Leads Tablosu
         const tbody = document.getElementById('leads-tbody');
-        if (data.leads.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="6" class="py-6 text-center text-gray-500">No leads recorded yet.</td></tr>';
-        } else {
-          tbody.innerHTML = data.leads.map(l => \`
-            <tr class="hover:bg-white/[0.02]">
-              <td class="py-3 px-2 text-xs text-gray-400">\${new Date(l.timestamp).toLocaleTimeString()}</td>
-              <td class="py-3 px-2 font-semibold text-white">\${l.avatar_name}</td>
-              <td class="py-3 px-2">
-                <span class="px-2 py-0.5 rounded text-[10px] font-bold \${l.plan === 'gold' ? 'bg-yellow-400/20 text-yellow-300 border border-yellow-400/30' : 'bg-gray-400/20 text-gray-300'}">
-                  \${l.plan.toUpperCase()}
-                </span>
-              </td>
-              <td class="py-3 px-2 text-xs text-gray-300">\${l.parcel_name}</td>
-              <td class="py-3 px-2 text-xs">
-                \${l.claimed_by ? '<span class="text-emerald-400 font-bold">✅ ' + l.claimed_by + '</span>' : '<span class="text-amber-400">🟡 Pending</span>'}
-              </td>
-              <td class="py-3 px-2">
-                <button onclick="banAvatar('\${l.avatar_name}')" class="text-[11px] bg-red-500/20 hover:bg-red-500/40 text-red-300 px-2 py-1 rounded">Ban</button>
-              </td>
-            </tr>
-          \`).join('');
-        }
+        tbody.innerHTML = data.leads.map(l => \`
+          <tr class="hover:bg-white/[0.02]">
+            <td class="py-3 px-3 text-xs text-gray-400">\${new Date(l.timestamp).toLocaleTimeString()}</td>
+            <td class="py-3 px-3 font-semibold text-white">\${l.avatar_name}</td>
+            <td class="py-3 px-3">
+              <span class="px-2 py-0.5 rounded text-[10px] font-bold \${l.plan === 'gold' ? 'bg-yellow-400/20 text-yellow-300' : 'bg-gray-400/20 text-gray-300'}">
+                \${l.plan.toUpperCase()}
+              </span>
+            </td>
+            <td class="py-3 px-3 text-xs text-gray-300">\${l.parcel_name}</td>
+            <td class="py-3 px-3 text-xs text-gray-400 truncate max-w-xs">\${l.message || '-'}</td>
+            <td class="py-3 px-3 text-xs">
+              \${l.claimed_by ? '<span class="text-emerald-400 font-bold">✅ ' + l.claimed_by + '</span>' : '<span class="text-amber-400">🟡 Pending</span>'}
+            </td>
+          </tr>
+        \`).join('');
 
-        // Discord Canlı Sohbet Akışı
-        const chatBox = document.getElementById('discord-chat');
-        if (data.messages && data.messages.length > 0) {
-          chatBox.innerHTML = data.messages.map(m => \`
-            <div class="p-2.5 rounded-xl bg-white/[0.02] border border-white/5">
-              <div class="flex items-center justify-between mb-1">
-                <span class="font-bold \${m.isBot ? 'text-yellow-400' : 'text-blue-400'}">\${m.author} \${m.isBot ? '<span class="text-[9px] bg-yellow-400/20 px-1 py-0.5 rounded">BOT</span>' : ''}</span>
-                <span class="text-[10px] text-gray-500">\${new Date(m.time).toLocaleTimeString()}</span>
-              </div>
-              <p class="text-gray-300 break-words">\${m.content}</p>
-            </div>
-          \`).join('');
-        }
-      } catch (e) {
-        console.error(e);
-      }
+        renderChat();
+      } catch (e) {}
     }
 
-    async function banAvatar(name) {
-      if (!confirm(\`Are you sure you want to ban \${name} from submitting leads?\`)) return;
-      await fetch('/api/admin/blacklist', {
+    function renderChat() {
+      const chatBox = document.getElementById('discord-chat');
+      const selectedServer = document.getElementById('server-filter').value;
+
+      const filtered = selectedServer === 'ALL' 
+        ? allMessages 
+        : allMessages.filter(m => m.server_name === selectedServer);
+
+      if (filtered.length === 0) {
+        chatBox.innerHTML = '<p class="text-gray-500 text-center py-8">No messages detected on this server yet.</p>';
+        return;
+      }
+
+      chatBox.innerHTML = filtered.map(m => \`
+        <div class="p-3 rounded-2xl bg-white/[0.02] border border-white/5 hover:border-white/10 transition">
+          <div class="flex items-center justify-between mb-1.5">
+            <div class="flex items-center gap-2">
+              <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                🏢 \${m.server_name}
+              </span>
+              <span class="text-[10px] text-gray-400">#\${m.channel_name}</span>
+            </div>
+            <span class="text-[10px] text-gray-500">\${new Date(m.time).toLocaleTimeString()}</span>
+          </div>
+          <div class="flex items-baseline gap-2">
+            <span class="font-bold text-white">\${m.author} \${m.isBot ? '<span class="text-[9px] bg-yellow-400/20 text-yellow-300 px-1 py-0.2 rounded">BOT</span>' : ''}:</span>
+            <span class="text-gray-300 break-words">\${m.content}</span>
+          </div>
+        </div>
+      \`).join('');
+    }
+
+    function exportCSV() {
+      if (globalLeads.length === 0) return alert('No leads to export yet!');
+      let csv = 'Time,Avatar,Plan,Parcel,Note,Status\\n';
+      globalLeads.forEach(l => {
+        csv += \`"\${new Date(l.timestamp).toLocaleString()}","\${l.avatar_name}","\${l.plan}","\${l.parcel_name}","\${(l.message||'').replace(/"/g, '""')}","\${l.claimed_by || 'Pending'}"\\n\`;
+      });
+      const blob = new Blob([csv], { type: 'text/csv' });
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.setAttribute('href', url);
+      a.setAttribute('download', 'landr_leads_export.csv');
+      a.click();
+    }
+
+    async function addSubscriber() {
+      const estate = document.getElementById('new-estate').value;
+      const owner = document.getElementById('new-owner').value;
+      const plan = document.getElementById('new-plan').value;
+      if (!estate || !owner) return alert('Please enter estate and owner name!');
+
+      await fetch('/api/admin/subscribers', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
-        body: JSON.stringify({ avatar_name: name })
+        body: JSON.stringify({ estate_name: estate, owner_avatar: owner, plan: plan })
       });
-      alert(\`Avatar \${name} blacklisted!\`);
+      document.getElementById('new-estate').value = '';
+      document.getElementById('new-owner').value = '';
       loadStats();
     }
 
@@ -498,7 +598,7 @@ app.get('/admin', (req, res) => {
       btn.disabled = true;
 
       try {
-        const res = await fetch('/api/inquire', {
+        await fetch('/api/inquire', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -515,12 +615,8 @@ app.get('/admin', (req, res) => {
         msg.classList.remove('hidden');
         setTimeout(() => msg.classList.add('hidden'), 4000);
         loadStats();
-      } catch (err) {
-        alert('Failed to dispatch test lead');
-      } finally {
-        btn.innerText = 'Dispatch Test Lead';
-        btn.disabled = false;
-      }
+      } catch (err) { alert('Failed'); } 
+      finally { btn.innerText = 'Dispatch Test Lead'; btn.disabled = false; }
     }
   </script>
 </body>
@@ -528,32 +624,9 @@ app.get('/admin', (req, res) => {
   `);
 });
 
-// =========================================================================
-// API ENDPOINTS
-// =========================================================================
-
-app.get('/api/parcels', (req, res) => {
-  res.json({ success: true, total: parcels.length, data: parcels });
-});
-
-app.get('/api/parcels/:id', (req, res) => {
-  const parcel = parcels.find(p => p.id === parseInt(req.params.id));
-  if (!parcel) return res.status(404).json({ success: false, message: "Parcel not found." });
-  res.json({ success: true, data: parcel });
-});
-
-// Güvenlik Kalkanı Entegre Edilmiş Inquire Endpoint'i
+// Güvenlik Kalkanlı Lead Endpoint'i
 app.post('/api/inquire', securityShield, async (req, res) => {
-  const {
-    avatar_name,
-    avatar_key,
-    parcel_id,
-    message,
-    plan = 'silver',              
-    channel_id,                   
-    landlord_discord_id,          
-    slurl
-  } = req.body;
+  const { avatar_name, avatar_key, parcel_id, message, plan = 'silver', channel_id, landlord_discord_id, slurl } = req.body;
 
   const parcel = parcels.find(p => p.id === parseInt(parcel_id)) || parcels[0];
   const isGold = (plan.toLowerCase() === 'gold');
@@ -652,7 +725,7 @@ app.post('/api/inquire', securityShield, async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`========================================`);
-  console.log(`  LANDR CORE API, BOT & SPY ENGINE ONLINE!`);
-  console.log(`  Admin URL: http://localhost:${PORT}/admin`);
+  console.log(`  LANDR MULTI-SERVER B2B ENGINE ONLINE!`);
+  console.log(`  Port: ${PORT}`);
   console.log(`========================================`);
 });
