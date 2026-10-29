@@ -13,7 +13,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '10kb' })); // Aşırı büyük veri saldırılarını (DDoS) engellemek için payload limiti
 
 // =========================================================================
 // DISCORD BOT INITIALIZATION
@@ -31,9 +31,10 @@ discordClient.once('ready', () => {
   console.log(`🤖 Landr Discord Bot online: ${discordClient.user.tag}`);
 });
 
-let leadHistory = []; // Gelen taleplerin canlı havuzu
+let leadHistory = [];
+const DEFAULT_CHANNEL_ID = '1565338282412478475';
 
-// "Claim Lead" Butonu Dinleyicisi
+// "Claim Lead" Buton Dinleyicisi
 discordClient.on('interactionCreate', async (interaction) => {
   if (!interaction.isButton()) return;
 
@@ -51,7 +52,6 @@ discordClient.on('interactionCreate', async (interaction) => {
 
     const claimerName = interaction.user.globalName || interaction.user.username;
 
-    // Embed'i yeşile çevir
     const updatedEmbed = EmbedBuilder.from(originalEmbed)
       .setColor(0x00FF88)
       .addFields({ 
@@ -74,8 +74,7 @@ discordClient.on('interactionCreate', async (interaction) => {
 
     await interaction.update({ embeds: [updatedEmbed], components: [disabledRow] });
     
-    // Panel tablosundaki eşleşen lead'i BUL VE GÜNCELLE
-    // Avatar ismini Embed'deki Resident Name alanından çıkarıyoruz:
+    // Paneldeki kaydı güncelle
     const residentField = originalEmbed.fields.find(f => f.name === '👤 Resident Name');
     let extractedAvatar = '';
     if (residentField) {
@@ -91,7 +90,6 @@ discordClient.on('interactionCreate', async (interaction) => {
 
     if (matchedLead) {
       matchedLead.claimed_by = claimerName;
-      console.log(`[LEAD CLAIMED IN DB] Avatar: ${matchedLead.avatar_name} -> Claimed by ${claimerName}`);
     }
   }
 });
@@ -104,12 +102,47 @@ if (DISCORD_BOT_TOKEN) {
 }
 
 // =========================================================================
-// MOCK DATABASE & HEALTH CHECK
+// SECURITY & DDOS SHIELD (GÜVENLİK VE SALDIRI KORUMASI)
+// =========================================================================
+const requestTracker = new Map(); // IP & Avatar bazlı hız takibi
+const blacklistedAvatars = new Set(); // Kara liste (Banlananlar)
+
+function securityShield(req, res, next) {
+  const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+
+  // 1. IP Hız Sınırı (1 dakikada max 15 istek)
+  const ipData = requestTracker.get(ip) || { count: 0, resetTime: now + 60000 };
+  if (now > ipData.resetTime) {
+    ipData.count = 1;
+    ipData.resetTime = now + 60000;
+  } else {
+    ipData.count++;
+  }
+  requestTracker.set(ip, ipData);
+
+  if (ipData.count > 15) {
+    console.warn(`[SECURITY ALERT] Rate limit exceeded by IP: ${ip}`);
+    return res.status(429).json({ error: "Too many requests. DDoS protection triggered." });
+  }
+
+  // 2. Kara Liste Kontrolü
+  const avatar = req.body?.avatar_name || '';
+  if (blacklistedAvatars.has(avatar.toLowerCase())) {
+    console.warn(`[SECURITY ALERT] Blocked blacklisted avatar: ${avatar}`);
+    return res.status(403).json({ error: "Access denied. Avatar is blacklisted." });
+  }
+
+  next();
+}
+
+// =========================================================================
+// DATABASE & HEALTH CHECK
 // =========================================================================
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
-    service: 'Landr Core API & Discord Bot v1.3',
+    service: 'Landr Core API & Security Shield v2.0',
     botOnline: discordClient.isReady(),
     timestamp: new Date()
   });
@@ -151,14 +184,35 @@ let parcels = [
 ];
 
 // =========================================================================
-// ADMIN DASHBOARD
+// ADMIN API & CANLI DISCORD CHAT OKUYUCU
 // =========================================================================
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "landr195306";
 
-app.get('/api/admin/stats', (req, res) => {
+// İstatistikler & Canlı Veri
+app.get('/api/admin/stats', async (req, res) => {
   const auth = req.headers['authorization'];
   if (auth !== `Bearer ${ADMIN_PASSWORD}`) {
     return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  // Canlı Discord Kanal Mesajlarını Çek
+  let channelMessages = [];
+  if (discordClient.isReady()) {
+    try {
+      const channel = await discordClient.channels.fetch(DEFAULT_CHANNEL_ID);
+      if (channel && channel.isTextBased()) {
+        const fetched = await channel.messages.fetch({ limit: 12 });
+        channelMessages = fetched.map(m => ({
+          id: m.id,
+          author: m.author.username,
+          isBot: m.author.bot,
+          content: m.content || (m.embeds[0] ? `[Embed: ${m.embeds[0].title || 'Card'}]` : ''),
+          time: m.createdAt
+        }));
+      }
+    } catch (e) {
+      console.error("Chat fetch error:", e.message);
+    }
   }
 
   res.json({
@@ -168,10 +222,27 @@ app.get('/api/admin/stats', (req, res) => {
     totalParcels: parcels.length,
     totalLeads: leadHistory.length,
     leads: [...leadHistory].reverse().slice(0, 20),
-    parcels: parcels
+    messages: channelMessages,
+    blacklistCount: blacklistedAvatars.size
   });
 });
 
+// Panelden Kara Listeye Ekleme
+app.post('/api/admin/blacklist', (req, res) => {
+  const auth = req.headers['authorization'];
+  if (auth !== `Bearer ${ADMIN_PASSWORD}`) return res.status(401).json({ error: "Unauthorized" });
+
+  const { avatar_name } = req.body;
+  if (avatar_name) {
+    blacklistedAvatars.add(avatar_name.toLowerCase());
+    return res.json({ success: true, message: `${avatar_name} has been blacklisted!` });
+  }
+  res.status(400).json({ error: "Missing avatar_name" });
+});
+
+// =========================================================================
+// ADMIN PANEL ARAYÜZÜ (CANLI CHAT & KORUMA ENTEGRELİ)
+// =========================================================================
 app.get('/admin', (req, res) => {
   res.send(`
 <!DOCTYPE html>
@@ -189,6 +260,7 @@ app.get('/admin', (req, res) => {
   </style>
 </head>
 <body class="min-h-screen">
+  <!-- GİRİŞ EKRANI -->
   <div id="login-modal" class="fixed inset-0 bg-black/90 flex items-center justify-center p-4 z-50">
     <div class="glass p-8 rounded-2xl w-full max-w-md border border-white/10 glow-gold">
       <div class="flex items-center gap-3 mb-6">
@@ -205,16 +277,20 @@ app.get('/admin', (req, res) => {
     </div>
   </div>
 
+  <!-- ANA DASHBOARD -->
   <div id="dashboard" class="hidden max-w-7xl mx-auto p-4 sm:p-8">
     <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 mb-8">
       <div class="flex items-center gap-3">
         <span class="text-4xl">🏡</span>
         <div>
           <h1 class="text-2xl font-extrabold text-white">Landr Command Center</h1>
-          <p class="text-sm text-gray-400">Second Life Real Estate & Lead Engine</p>
+          <p class="text-sm text-gray-400">Security Shield & Live Discord Spy Engine</p>
         </div>
       </div>
       <div class="flex items-center gap-3">
+        <span class="px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-2 bg-blue-500/20 text-blue-400 border border-blue-500/30">
+          🛡️ DDoS Shield Active
+        </span>
         <span id="bot-badge" class="px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-2 bg-green-500/20 text-green-400 border border-green-500/30">
           <span class="w-2 h-2 rounded-full bg-green-400 animate-pulse"></span>
           Bot Online
@@ -223,6 +299,7 @@ app.get('/admin', (req, res) => {
       </div>
     </div>
 
+    <!-- KPI Kartları -->
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
       <div class="glass p-5 rounded-2xl">
         <p class="text-xs font-semibold text-gray-400 uppercase">Bot Latency</p>
@@ -235,9 +312,9 @@ app.get('/admin', (req, res) => {
         <p class="text-[11px] text-gray-500 mt-1">Silver & Gold requests</p>
       </div>
       <div class="glass p-5 rounded-2xl">
-        <p class="text-xs font-semibold text-gray-400 uppercase">Active Parcels</p>
-        <h3 id="stat-parcels" class="text-2xl font-bold text-blue-400 mt-1">2</h3>
-        <p class="text-[11px] text-gray-500 mt-1">In-world inventory</p>
+        <p class="text-xs font-semibold text-gray-400 uppercase">Security Blocked</p>
+        <h3 id="stat-blacklist" class="text-2xl font-bold text-red-400 mt-1">0</h3>
+        <p class="text-[11px] text-gray-500 mt-1">Banned avatars / bots</p>
       </div>
       <div class="glass p-5 rounded-2xl">
         <p class="text-xs font-semibold text-gray-400 uppercase">Server Status</p>
@@ -246,32 +323,53 @@ app.get('/admin', (req, res) => {
       </div>
     </div>
 
-    <div class="glass rounded-2xl p-6 mb-8">
-      <div class="flex items-center justify-between mb-4">
-        <h2 class="text-lg font-bold text-white flex items-center gap-2">
-          <span>⚡</span> Recent Lead Inquiries
-        </h2>
-        <button onclick="loadStats()" class="text-xs text-yellow-400 hover:underline">Refresh Feed</button>
+    <!-- İKİ KOLONLU BÖLÜM: Sol (Leads), Sağ (Canlı Discord Sohbeti) -->
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-8">
+      <!-- Canlı Gelen Talepler (2 Kolon) -->
+      <div class="lg:col-span-2 glass rounded-2xl p-6">
+        <div class="flex items-center justify-between mb-4">
+          <h2 class="text-lg font-bold text-white flex items-center gap-2">
+            <span>⚡</span> In-World Leads (Second Life)
+          </h2>
+          <button onclick="loadStats()" class="text-xs text-yellow-400 hover:underline">Refresh</button>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-left text-sm">
+            <thead class="text-xs uppercase text-gray-400 border-b border-white/5">
+              <tr>
+                <th class="py-3 px-2">Time</th>
+                <th class="py-3 px-2">Avatar</th>
+                <th class="py-3 px-2">Tier</th>
+                <th class="py-3 px-2">Parcel</th>
+                <th class="py-3 px-2">Agent Status</th>
+                <th class="py-3 px-2">Action</th>
+              </tr>
+            </thead>
+            <tbody id="leads-tbody" class="divide-y divide-white/5 text-gray-300">
+              <tr><td colspan="6" class="py-6 text-center text-gray-500">No leads recorded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
-      <div class="overflow-x-auto">
-        <table class="w-full text-left text-sm">
-          <thead class="text-xs uppercase text-gray-400 border-b border-white/5">
-            <tr>
-              <th class="py-3 px-2">Time</th>
-              <th class="py-3 px-2">Avatar</th>
-              <th class="py-3 px-2">Tier</th>
-              <th class="py-3 px-2">Parcel / Region</th>
-              <th class="py-3 px-2">Customer Note</th>
-              <th class="py-3 px-2">Agent Status</th>
-            </tr>
-          </thead>
-          <tbody id="leads-tbody" class="divide-y divide-white/5 text-gray-300">
-            <tr><td colspan="6" class="py-6 text-center text-gray-500">No leads recorded yet. Try dispatching one below!</td></tr>
-          </tbody>
-        </table>
+
+      <!-- CANLI DİSCORD KANAL SOHBETİ (1 Kolon) -->
+      <div class="glass rounded-2xl p-6 flex flex-col h-[480px]">
+        <div class="flex items-center justify-between mb-4 border-b border-white/5 pb-3">
+          <h2 class="text-base font-bold text-white flex items-center gap-2">
+            <span class="text-indigo-400">💬</span> Discord Channel Spy
+          </h2>
+          <span class="text-[11px] text-emerald-400 flex items-center gap-1">
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span> Live
+          </span>
+        </div>
+        <!-- Sohbet Akışı -->
+        <div id="discord-chat" class="flex-1 overflow-y-auto space-y-3 pr-2 text-xs">
+          <p class="text-gray-500 text-center py-8">Fetching live channel chatter...</p>
+        </div>
       </div>
     </div>
 
+    <!-- Hızlı Test Fırlatıcı -->
     <div class="glass rounded-2xl p-6">
       <h2 class="text-lg font-bold text-white mb-2 flex items-center gap-2">
         <span>🚀</span> Manual Lead Test Dispatcher
@@ -323,7 +421,7 @@ app.get('/admin', (req, res) => {
       document.getElementById('login-modal').classList.add('hidden');
       document.getElementById('dashboard').classList.remove('hidden');
       loadStats();
-      setInterval(loadStats, 4000);
+      setInterval(loadStats, 4000); // 4 saniyede bir canli yenile
     }
 
     async function loadStats() {
@@ -336,11 +434,12 @@ app.get('/admin', (req, res) => {
 
         document.getElementById('stat-ping').innerText = data.ping + ' ms';
         document.getElementById('stat-leads').innerText = data.totalLeads;
-        document.getElementById('stat-parcels').innerText = data.totalParcels;
+        document.getElementById('stat-blacklist').innerText = data.blacklistCount;
 
+        // Leads Tablosu
         const tbody = document.getElementById('leads-tbody');
         if (data.leads.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="6" class="py-6 text-center text-gray-500">No leads recorded yet. Try dispatching one below!</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="6" class="py-6 text-center text-gray-500">No leads recorded yet.</td></tr>';
         } else {
           tbody.innerHTML = data.leads.map(l => \`
             <tr class="hover:bg-white/[0.02]">
@@ -352,16 +451,43 @@ app.get('/admin', (req, res) => {
                 </span>
               </td>
               <td class="py-3 px-2 text-xs text-gray-300">\${l.parcel_name}</td>
-              <td class="py-3 px-2 text-xs text-gray-400 truncate max-w-xs">\${l.message || '-'}</td>
               <td class="py-3 px-2 text-xs">
-                \${l.claimed_by ? '<span class="text-emerald-400 font-bold">✅ ' + l.claimed_by + '</span>' : '<span class="text-amber-400 animate-pulse">🟡 Pending</span>'}
+                \${l.claimed_by ? '<span class="text-emerald-400 font-bold">✅ ' + l.claimed_by + '</span>' : '<span class="text-amber-400">🟡 Pending</span>'}
+              </td>
+              <td class="py-3 px-2">
+                <button onclick="banAvatar('\${l.avatar_name}')" class="text-[11px] bg-red-500/20 hover:bg-red-500/40 text-red-300 px-2 py-1 rounded">Ban</button>
               </td>
             </tr>
+          \`).join('');
+        }
+
+        // Discord Canlı Sohbet Akışı
+        const chatBox = document.getElementById('discord-chat');
+        if (data.messages && data.messages.length > 0) {
+          chatBox.innerHTML = data.messages.map(m => \`
+            <div class="p-2.5 rounded-xl bg-white/[0.02] border border-white/5">
+              <div class="flex items-center justify-between mb-1">
+                <span class="font-bold \${m.isBot ? 'text-yellow-400' : 'text-blue-400'}">\${m.author} \${m.isBot ? '<span class="text-[9px] bg-yellow-400/20 px-1 py-0.5 rounded">BOT</span>' : ''}</span>
+                <span class="text-[10px] text-gray-500">\${new Date(m.time).toLocaleTimeString()}</span>
+              </div>
+              <p class="text-gray-300 break-words">\${m.content}</p>
+            </div>
           \`).join('');
         }
       } catch (e) {
         console.error(e);
       }
+    }
+
+    async function banAvatar(name) {
+      if (!confirm(\`Are you sure you want to ban \${name} from submitting leads?\`)) return;
+      await fetch('/api/admin/blacklist', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+        body: JSON.stringify({ avatar_name: name })
+      });
+      alert(\`Avatar \${name} blacklisted!\`);
+      loadStats();
     }
 
     async function triggerTestLead(event) {
@@ -416,7 +542,8 @@ app.get('/api/parcels/:id', (req, res) => {
   res.json({ success: true, data: parcel });
 });
 
-app.post('/api/inquire', async (req, res) => {
+// Güvenlik Kalkanı Entegre Edilmiş Inquire Endpoint'i
+app.post('/api/inquire', securityShield, async (req, res) => {
   const {
     avatar_name,
     avatar_key,
@@ -525,7 +652,7 @@ app.post('/api/inquire', async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`========================================`);
-  console.log(`  LANDR CORE API, BOT & ADMIN PANEL ONLINE!`);
+  console.log(`  LANDR CORE API, BOT & SPY ENGINE ONLINE!`);
   console.log(`  Admin URL: http://localhost:${PORT}/admin`);
   console.log(`========================================`);
 });
