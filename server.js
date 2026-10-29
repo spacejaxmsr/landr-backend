@@ -31,7 +31,7 @@ discordClient.once('ready', () => {
   console.log(`🤖 Landr Discord Bot online: ${discordClient.user.tag}`);
 });
 
-// INTERACTION HANDLER: "Claim Lead" (Ben İlgileniyorum) Butonu Dinleyicisi
+// "Claim Lead" (Ben İlgileniyorum) Butonu Dinleyicisi
 discordClient.on('interactionCreate', async (interaction) => {
   if (!interaction.isButton()) return;
 
@@ -39,7 +39,6 @@ discordClient.on('interactionCreate', async (interaction) => {
     const originalEmbed = interaction.message.embeds[0];
     if (!originalEmbed) return;
 
-    // Zaten alınmış mı kontrol et
     const alreadyClaimed = originalEmbed.fields.some(f => f.name === '📌 Status');
     if (alreadyClaimed) {
       return interaction.reply({ 
@@ -48,16 +47,14 @@ discordClient.on('interactionCreate', async (interaction) => {
       });
     }
 
-    // Embed'i yeşile çevir ve alanı güncelle
     const updatedEmbed = EmbedBuilder.from(originalEmbed)
-      .setColor(0x00FF88) // Neon Yeşil (Alındı)
+      .setColor(0x00FF88)
       .addFields({ 
         name: '📌 Status', 
         value: `✅ **Claimed by:** <@${interaction.user.id}>`, 
         inline: false 
       });
 
-    // Butonları güncelle (Claim butonunu devre dışı bırak)
     const disabledRow = new ActionRowBuilder().addComponents(
       interaction.message.components[0].components.map(comp => {
         if (comp.customId === 'claim_lead') {
@@ -71,7 +68,12 @@ discordClient.on('interactionCreate', async (interaction) => {
     );
 
     await interaction.update({ embeds: [updatedEmbed], components: [disabledRow] });
-    console.log(`[LEAD CLAIMED] Lead claimed by ${interaction.user.tag}`);
+    
+    // Panel geçmişindeki durumu güncelle
+    const match = leadHistory.find(l => l.avatar_name && originalEmbed.description.includes(l.parcel_name));
+    if (match) {
+      match.claimed_by = interaction.user.username;
+    }
   }
 });
 
@@ -83,7 +85,7 @@ if (DISCORD_BOT_TOKEN) {
 }
 
 // =========================================================================
-// MOCK DATABASE & SPAM PROTECTION (RATE LIMITING)
+// VERİ HAVUZU & LOGLAR
 // =========================================================================
 let parcels = [
   {
@@ -120,43 +122,283 @@ let parcels = [
   }
 ];
 
-let userWishlists = {};
-// Son istek zamanları (Spam önleme havuzu: avatarKey -> timestamp)
+let leadHistory = [];
 const leadCooldowns = new Map();
+let userWishlists = {};
 
 // =========================================================================
-// API ENDPOINTS
+// ADMIN DASHBOARD (ÖZEL ŞİFREN: landr195306)
 // =========================================================================
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "landr195306";
 
-// 1. Health Check
-app.get('/api/health', (req, res) => {
+// Dashboard Veri Endpoint'i
+app.get('/api/admin/stats', (req, res) => {
+  const auth = req.headers['authorization'];
+  if (auth !== `Bearer ${ADMIN_PASSWORD}`) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
   res.json({
-    status: 'ok',
-    service: 'Landr Core API & Discord Bot v1.2',
     botOnline: discordClient.isReady(),
-    timestamp: new Date()
+    botTag: discordClient.user?.tag || "Offline",
+    ping: discordClient.ws.ping || 0,
+    totalParcels: parcels.length,
+    totalLeads: leadHistory.length,
+    leads: leadHistory.slice(-20).reverse(),
+    parcels: parcels
   });
 });
 
-// 2. HUD Listings
+// Admin Paneli Web Arayüzü
+app.get('/admin', (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Landr Control Hub</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    body { font-family: 'Plus Jakarta Sans', sans-serif; background: #0B0E14; color: #E2E8F0; }
+    .glass { background: rgba(22, 27, 34, 0.7); backdrop-filter: blur(12px); border: 1px solid rgba(255, 255, 255, 0.08); }
+    .glow-gold { box-shadow: 0 0 25px rgba(255, 215, 0, 0.15); }
+  </style>
+</head>
+<body class="min-h-screen">
+  <!-- GİRİŞ EKRANI -->
+  <div id="login-modal" class="fixed inset-0 bg-black/90 flex items-center justify-center p-4 z-50">
+    <div class="glass p-8 rounded-2xl w-full max-w-md border border-white/10 glow-gold">
+      <div class="flex items-center gap-3 mb-6">
+        <span class="text-3xl">🏡</span>
+        <div>
+          <h1 class="text-2xl font-bold bg-gradient-to-r from-yellow-400 to-amber-200 bg-clip-text text-transparent">Landr Hub</h1>
+          <p class="text-xs text-gray-400">Admin Control Panel</p>
+        </div>
+      </div>
+      <label class="block text-xs font-semibold text-gray-400 uppercase mb-2">Master Password</label>
+      <input type="password" id="pass-input" placeholder="••••••••" class="w-full bg-[#12161F] border border-white/10 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-yellow-400 mb-4 text-white">
+      <button onclick="login()" class="w-full bg-yellow-400 hover:bg-yellow-300 text-black font-bold py-3 rounded-xl transition duration-200">Access Hub</button>
+      <p id="login-err" class="text-xs text-red-400 mt-3 text-center hidden">Invalid master password!</p>
+    </div>
+  </div>
+
+  <!-- ANA DASHBOARD -->
+  <div id="dashboard" class="hidden max-w-7xl mx-auto p-4 sm:p-8">
+    <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 mb-8">
+      <div class="flex items-center gap-3">
+        <span class="text-4xl">🏡</span>
+        <div>
+          <h1 class="text-2xl font-extrabold text-white">Landr Command Center</h1>
+          <p class="text-sm text-gray-400">Second Life Real Estate & Lead Engine</p>
+        </div>
+      </div>
+      <div class="flex items-center gap-3">
+        <span id="bot-badge" class="px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-2 bg-green-500/20 text-green-400 border border-green-500/30">
+          <span class="w-2 h-2 rounded-full bg-green-400 animate-pulse"></span>
+          Bot Online
+        </span>
+        <button onclick="logout()" class="px-4 py-1.5 glass hover:bg-red-500/20 text-gray-400 hover:text-red-400 rounded-xl text-xs font-semibold transition">Logout</button>
+      </div>
+    </div>
+
+    <!-- KPI Kartları -->
+    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
+      <div class="glass p-5 rounded-2xl">
+        <p class="text-xs font-semibold text-gray-400 uppercase">Bot Latency</p>
+        <h3 id="stat-ping" class="text-2xl font-bold text-white mt-1">-- ms</h3>
+        <p class="text-[11px] text-gray-500 mt-1">Discord WebSocket</p>
+      </div>
+      <div class="glass p-5 rounded-2xl">
+        <p class="text-xs font-semibold text-gray-400 uppercase">Total Leads Captured</p>
+        <h3 id="stat-leads" class="text-2xl font-bold text-yellow-400 mt-1">0</h3>
+        <p class="text-[11px] text-gray-500 mt-1">Silver & Gold requests</p>
+      </div>
+      <div class="glass p-5 rounded-2xl">
+        <p class="text-xs font-semibold text-gray-400 uppercase">Active Parcels</p>
+        <h3 id="stat-parcels" class="text-2xl font-bold text-blue-400 mt-1">2</h3>
+        <p class="text-[11px] text-gray-500 mt-1">In-world inventory</p>
+      </div>
+      <div class="glass p-5 rounded-2xl">
+        <p class="text-xs font-semibold text-gray-400 uppercase">Server Status</p>
+        <h3 class="text-2xl font-bold text-emerald-400 mt-1">7/24 Active</h3>
+        <p class="text-[11px] text-gray-500 mt-1">Cron-job pinged</p>
+      </div>
+    </div>
+
+    <!-- Canlı Gelen Talepler -->
+    <div class="glass rounded-2xl p-6 mb-8">
+      <div class="flex items-center justify-between mb-4">
+        <h2 class="text-lg font-bold text-white flex items-center gap-2">
+          <span>⚡</span> Recent Lead Inquiries
+        </h2>
+        <button onclick="loadStats()" class="text-xs text-yellow-400 hover:underline">Refresh Feed</button>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-sm">
+          <thead class="text-xs uppercase text-gray-400 border-b border-white/5">
+            <tr>
+              <th class="py-3 px-2">Time</th>
+              <th class="py-3 px-2">Avatar</th>
+              <th class="py-3 px-2">Tier</th>
+              <th class="py-3 px-2">Parcel / Region</th>
+              <th class="py-3 px-2">Customer Note</th>
+              <th class="py-3 px-2">Agent Status</th>
+            </tr>
+          </thead>
+          <tbody id="leads-tbody" class="divide-y divide-white/5 text-gray-300">
+            <tr><td colspan="6" class="py-6 text-center text-gray-500">No leads recorded yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Hızlı Test Fırlatıcı -->
+    <div class="glass rounded-2xl p-6">
+      <h2 class="text-lg font-bold text-white mb-2 flex items-center gap-2">
+        <span>🚀</span> Manual Lead Test Dispatcher
+      </h2>
+      <p class="text-xs text-gray-400 mb-4">Send a simulation lead to your Discord channel and test bot buttons directly.</p>
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-4">
+        <input type="text" id="test-avatar" placeholder="Avatar Name" value="Demo Resident" class="bg-[#12161F] border border-white/10 rounded-xl px-3 py-2 text-sm text-white">
+        <select id="test-tier" class="bg-[#12161F] border border-white/10 rounded-xl px-3 py-2 text-sm text-white">
+          <option value="silver">Silver Tier (Channel)</option>
+          <option value="gold">Gold VIP Tier (Channel + DM)</option>
+        </select>
+        <button onclick="triggerTestLead()" class="bg-yellow-400 hover:bg-yellow-300 text-black font-bold py-2 rounded-xl text-sm transition">Dispatch Test Lead</button>
+      </div>
+      <p id="dispatch-msg" class="text-xs text-green-400 hidden"></p>
+    </div>
+  </div>
+
+  <script>
+    let token = localStorage.getItem('landr_admin_token') || '';
+
+    if (token) {
+      showDashboard();
+    }
+
+    async function login() {
+      const pass = document.getElementById('pass-input').value;
+      try {
+        const res = await fetch('/api/admin/stats', {
+          headers: { 'Authorization': 'Bearer ' + pass }
+        });
+        if (res.ok) {
+          token = pass;
+          localStorage.setItem('landr_admin_token', token);
+          showDashboard();
+        } else {
+          document.getElementById('login-err').classList.remove('hidden');
+        }
+      } catch (e) {
+        alert('Connection error');
+      }
+    }
+
+    function logout() {
+      localStorage.removeItem('landr_admin_token');
+      location.reload();
+    }
+
+    function showDashboard() {
+      document.getElementById('login-modal').classList.add('hidden');
+      document.getElementById('dashboard').classList.remove('hidden');
+      loadStats();
+      setInterval(loadStats, 10000);
+    }
+
+    async function loadStats() {
+      try {
+        const res = await fetch('/api/admin/stats', {
+          headers: { 'Authorization': 'Bearer ' + token }
+        });
+        if (!res.ok) return logout();
+        const data = await res.json();
+
+        document.getElementById('stat-ping').innerText = data.ping + ' ms';
+        document.getElementById('stat-leads').innerText = data.totalLeads;
+        document.getElementById('stat-parcels').innerText = data.totalParcels;
+
+        const tbody = document.getElementById('leads-tbody');
+        if (data.leads.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="6" class="py-6 text-center text-gray-500">No leads recorded yet. Try dispatching one below!</td></tr>';
+        } else {
+          tbody.innerHTML = data.leads.map(l => \`
+            <tr class="hover:bg-white/[0.02]">
+              <td class="py-3 px-2 text-xs text-gray-400">\${new Date(l.timestamp).toLocaleTimeString()}</td>
+              <td class="py-3 px-2 font-semibold text-white">\${l.avatar_name}</td>
+              <td class="py-3 px-2">
+                <span class="px-2 py-0.5 rounded text-[10px] font-bold \${l.plan === 'gold' ? 'bg-yellow-400/20 text-yellow-300 border border-yellow-400/30' : 'bg-gray-400/20 text-gray-300'}">
+                  \${l.plan.toUpperCase()}
+                </span>
+              </td>
+              <td class="py-3 px-2 text-xs text-gray-300">\${l.parcel_name}</td>
+              <td class="py-3 px-2 text-xs text-gray-400 truncate max-w-xs">\${l.message || '-'}</td>
+              <td class="py-3 px-2 text-xs">
+                \${l.claimed_by ? '<span class="text-green-400 font-semibold">✅ ' + l.claimed_by + '</span>' : '<span class="text-amber-400">🟡 Pending</span>'}
+              </td>
+            </tr>
+          \`).join('');
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function triggerTestLead() {
+      const avatar = document.getElementById('test-avatar').value;
+      const tier = document.getElementById('test-tier').value;
+      const btn = event.target;
+      btn.innerText = 'Dispatching...';
+      btn.disabled = true;
+
+      try {
+        const res = await fetch('/api/inquire', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            avatar_name: avatar,
+            plan: tier,
+            channel_id: '1565338282412478475',
+            landlord_discord_id: '343810560787480582',
+            parcel_id: 1,
+            message: 'Lead sent directly from Landr Web Control Hub!'
+          })
+        });
+        const msg = document.getElementById('dispatch-msg');
+        msg.innerText = '✅ Lead successfully sent to Discord!';
+        msg.classList.remove('hidden');
+        setTimeout(() => msg.classList.add('hidden'), 4000);
+        loadStats();
+      } catch (err) {
+        alert('Failed to dispatch test lead');
+      } finally {
+        btn.innerText = 'Dispatch Test Lead';
+        btn.disabled = false;
+      }
+    }
+  </script>
+</body>
+</html>
+  `);
+});
+
+// =========================================================================
+// API ENDPOINTS (HUD & LEAD DISPATCHER)
+// =========================================================================
+
 app.get('/api/parcels', (req, res) => {
-  res.json({
-    success: true,
-    total: parcels.length,
-    data: parcels
-  });
+  res.json({ success: true, total: parcels.length, data: parcels });
 });
 
-// 3. Single Parcel Detail
 app.get('/api/parcels/:id', (req, res) => {
   const parcel = parcels.find(p => p.id === parseInt(req.params.id));
-  if (!parcel) {
-    return res.status(404).json({ success: false, message: "Parcel not found." });
-  }
+  if (!parcel) return res.status(404).json({ success: false, message: "Parcel not found." });
   res.json({ success: true, data: parcel });
 });
 
-// 4. Discord Lead Notification with Interactive Buttons & Cooldown
 app.post('/api/inquire', async (req, res) => {
   const {
     avatar_name,
@@ -169,7 +411,7 @@ app.post('/api/inquire', async (req, res) => {
     slurl
   } = req.body;
 
-  // SPAM KORUMASI (60 saniye soğuma süresi)
+  // Rate Limiting
   const clientKey = avatar_key || avatar_name;
   if (clientKey) {
     const lastRequest = leadCooldowns.get(clientKey);
@@ -187,7 +429,17 @@ app.post('/api/inquire', async (req, res) => {
   const parcel = parcels.find(p => p.id === parseInt(parcel_id)) || parcels[0];
   const isGold = (plan.toLowerCase() === 'gold');
 
-  console.log(`[LEAD ALERT] [${plan.toUpperCase()}] ${avatar_name} -> ${parcel.sim_name} (Lot #${parcel.lot_number})`);
+  leadHistory.push({
+    avatar_name,
+    avatar_key,
+    plan,
+    parcel_name: `${parcel.sim_name} (Lot #${parcel.lot_number})`,
+    message: message || "Requested contact via HUD.",
+    timestamp: new Date(),
+    claimed_by: null
+  });
+
+  console.log(`[LEAD ALERT] [${plan.toUpperCase()}] ${avatar_name} -> ${parcel.sim_name}`);
 
   let botSentStatus = { channel: false, dm: false, errors: [] };
 
@@ -211,77 +463,47 @@ app.post('/api/inquire', async (req, res) => {
       .setFooter({ text: "Landr Real Estate Network • Interactive Lead Management" })
       .setTimestamp();
 
-    // INTERAKTIF BUTONLAR (Teleport + Profil + Claim)
     const actionRow = new ActionRowBuilder().addComponents(
-      new ButtonBuilder()
-        .setLabel('Teleport to Parcel')
-        .setURL(parcelSlurl)
-        .setStyle(ButtonStyle.Link)
+      new ButtonBuilder().setLabel('Teleport to Parcel').setURL(parcelSlurl).setStyle(ButtonStyle.Link)
     );
 
     if (profileUrl) {
       actionRow.addComponents(
-        new ButtonBuilder()
-          .setLabel('View SL Profile')
-          .setURL(profileUrl)
-          .setStyle(ButtonStyle.Link)
+        new ButtonBuilder().setLabel('View SL Profile').setURL(profileUrl).setStyle(ButtonStyle.Link)
       );
     }
 
-    // "Claim Lead" Butonu (Sadece kanaldaki mesaja eklenir, böylece ekip kapışmaz)
     actionRow.addComponents(
-      new ButtonBuilder()
-        .setCustomId('claim_lead')
-        .setLabel('Claim Lead 🙋‍♂️')
-        .setStyle(ButtonStyle.Primary)
+      new ButtonBuilder().setCustomId('claim_lead').setLabel('Claim Lead 🙋‍♂️').setStyle(ButtonStyle.Primary)
     );
 
-    // 1. Kanala Gönder (Embed + Butonlar)
     if (channel_id) {
       try {
         const channel = await discordClient.channels.fetch(channel_id);
         if (channel && channel.isTextBased()) {
           await channel.send({ embeds: [leadEmbed], components: [actionRow] });
           botSentStatus.channel = true;
-          console.log(`[DISCORD BOT] Lead sent to channel #${channel.name}`);
         }
       } catch (err) {
-        console.error(`[DISCORD BOT CHANNEL ERROR]: ${err.message}`);
         botSentStatus.errors.push(`Channel: ${err.message}`);
       }
     }
 
-    // 2. Gold VIP DM Gönder
     if (isGold && landlord_discord_id) {
       try {
         const user = await discordClient.users.fetch(landlord_discord_id);
         if (user) {
-          // DM'e sadece Link butonları koyalım (DM'de birden fazla kişi olmadığı için claim butonuna gerek yok)
           const dmRow = new ActionRowBuilder().addComponents(
-            new ButtonBuilder()
-              .setLabel('Teleport to Parcel')
-              .setURL(parcelSlurl)
-              .setStyle(ButtonStyle.Link)
+            new ButtonBuilder().setLabel('Teleport to Parcel').setURL(parcelSlurl).setStyle(ButtonStyle.Link)
           );
-          if (profileUrl) {
-            dmRow.addComponents(
-              new ButtonBuilder()
-                .setLabel('View SL Profile')
-                .setURL(profileUrl)
-                .setStyle(ButtonStyle.Link)
-            );
-          }
-
           await user.send({
             content: `⚡ **VIP INSTANT LEAD:** **${avatar_name}** just submitted an inquiry for **${parcel.sim_name}**!`,
             embeds: [leadEmbed],
             components: [dmRow]
           });
           botSentStatus.dm = true;
-          console.log(`[DISCORD BOT DM] DM sent to ${user.tag}`);
         }
       } catch (err) {
-        console.error(`[DISCORD BOT DM ERROR]: ${err.message}`);
         botSentStatus.errors.push(`DM: ${err.message}`);
       }
     }
@@ -296,27 +518,9 @@ app.post('/api/inquire', async (req, res) => {
   });
 });
 
-// 5. Wishlist
-app.post('/api/wishlist', (req, res) => {
-  const { user_avatar, parcel_id } = req.body;
-  if (!userWishlists[user_avatar]) {
-    userWishlists[user_avatar] = [];
-  }
-  
-  if (!userWishlists[user_avatar].includes(parcel_id)) {
-    userWishlists[user_avatar].push(parcel_id);
-  }
-
-  res.json({
-    success: true,
-    message: "Parcel added to wishlist!",
-    wishlist: userWishlists[user_avatar]
-  });
-});
-
 app.listen(PORT, () => {
   console.log(`========================================`);
-  console.log(`  LANDR CORE API & DISCORD BOT ONLINE!`);
-  console.log(`  Port: ${PORT}`);
+  console.log(`  LANDR CORE API, BOT & ADMIN PANEL ONLINE!`);
+  console.log(`  Admin URL: http://localhost:${PORT}/admin`);
   console.log(`========================================`);
 });
