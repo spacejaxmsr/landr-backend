@@ -31,6 +31,8 @@ discordClient.once('ready', () => {
   console.log(`🤖 Landr Discord Bot online: ${discordClient.user.tag}`);
 });
 
+let leadHistory = []; // Gelen taleplerin canlı havuzu
+
 // "Claim Lead" (Ben İlgileniyorum) Butonu Dinleyicisi
 discordClient.on('interactionCreate', async (interaction) => {
   if (!interaction.isButton()) return;
@@ -47,19 +49,23 @@ discordClient.on('interactionCreate', async (interaction) => {
       });
     }
 
+    const claimerName = interaction.user.globalName || interaction.user.username;
+
+    // Embed'i yeşile çevir
     const updatedEmbed = EmbedBuilder.from(originalEmbed)
       .setColor(0x00FF88)
       .addFields({ 
         name: '📌 Status', 
-        value: `✅ **Claimed by:** <@${interaction.user.id}>`, 
+        value: `✅ **Claimed by:** <@${interaction.user.id}> (${claimerName})`, 
         inline: false 
       });
 
+    // Butonu pasife al
     const disabledRow = new ActionRowBuilder().addComponents(
       interaction.message.components[0].components.map(comp => {
         if (comp.customId === 'claim_lead') {
           return ButtonBuilder.from(comp)
-            .setLabel(`Claimed by ${interaction.user.username}`)
+            .setLabel(`Claimed by ${claimerName}`)
             .setStyle(ButtonStyle.Success)
             .setDisabled(true);
         }
@@ -69,11 +75,13 @@ discordClient.on('interactionCreate', async (interaction) => {
 
     await interaction.update({ embeds: [updatedEmbed], components: [disabledRow] });
     
-    // Panel geçmişindeki durumu güncelle
-    const match = leadHistory.find(l => l.avatar_name && originalEmbed.description.includes(l.parcel_name));
-    if (match) {
-      match.claimed_by = interaction.user.username;
+    // Panel tablosundaki son eşleşen lead'i bul ve durumunu anında güncelle!
+    const targetLead = leadHistory.find(l => l.message_id === interaction.message.id) || leadHistory[leadHistory.length - 1];
+    if (targetLead) {
+      targetLead.claimed_by = claimerName;
     }
+
+    console.log(`[LEAD CLAIMED] Lead claimed by ${interaction.user.tag}`);
   }
 });
 
@@ -85,7 +93,7 @@ if (DISCORD_BOT_TOKEN) {
 }
 
 // =========================================================================
-// VERİ HAVUZU & LOGLAR
+// MOCK DATABASE & COOLDOWNS
 // =========================================================================
 let parcels = [
   {
@@ -122,16 +130,14 @@ let parcels = [
   }
 ];
 
-let leadHistory = [];
 const leadCooldowns = new Map();
 let userWishlists = {};
 
 // =========================================================================
-// ADMIN DASHBOARD (ÖZEL ŞİFREN: landr195306)
+// ADMIN DASHBOARD (ŞİFREN: landr195306)
 // =========================================================================
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "landr195306";
 
-// Dashboard Veri Endpoint'i
 app.get('/api/admin/stats', (req, res) => {
   const auth = req.headers['authorization'];
   if (auth !== `Bearer ${ADMIN_PASSWORD}`) {
@@ -144,12 +150,11 @@ app.get('/api/admin/stats', (req, res) => {
     ping: discordClient.ws.ping || 0,
     totalParcels: parcels.length,
     totalLeads: leadHistory.length,
-    leads: leadHistory.slice(-20).reverse(),
+    leads: [...leadHistory].reverse().slice(0, 20),
     parcels: parcels
   });
 });
 
-// Admin Paneli Web Arayüzü
 app.get('/admin', (req, res) => {
   res.send(`
 <!DOCTYPE html>
@@ -167,7 +172,6 @@ app.get('/admin', (req, res) => {
   </style>
 </head>
 <body class="min-h-screen">
-  <!-- GİRİŞ EKRANI -->
   <div id="login-modal" class="fixed inset-0 bg-black/90 flex items-center justify-center p-4 z-50">
     <div class="glass p-8 rounded-2xl w-full max-w-md border border-white/10 glow-gold">
       <div class="flex items-center gap-3 mb-6">
@@ -184,7 +188,6 @@ app.get('/admin', (req, res) => {
     </div>
   </div>
 
-  <!-- ANA DASHBOARD -->
   <div id="dashboard" class="hidden max-w-7xl mx-auto p-4 sm:p-8">
     <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 mb-8">
       <div class="flex items-center gap-3">
@@ -203,7 +206,6 @@ app.get('/admin', (req, res) => {
       </div>
     </div>
 
-    <!-- KPI Kartları -->
     <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
       <div class="glass p-5 rounded-2xl">
         <p class="text-xs font-semibold text-gray-400 uppercase">Bot Latency</p>
@@ -227,7 +229,6 @@ app.get('/admin', (req, res) => {
       </div>
     </div>
 
-    <!-- Canlı Gelen Talepler -->
     <div class="glass rounded-2xl p-6 mb-8">
       <div class="flex items-center justify-between mb-4">
         <h2 class="text-lg font-bold text-white flex items-center gap-2">
@@ -248,13 +249,12 @@ app.get('/admin', (req, res) => {
             </tr>
           </thead>
           <tbody id="leads-tbody" class="divide-y divide-white/5 text-gray-300">
-            <tr><td colspan="6" class="py-6 text-center text-gray-500">No leads recorded yet.</td></tr>
+            <tr><td colspan="6" class="py-6 text-center text-gray-500">No leads recorded yet. Try dispatching one below!</td></tr>
           </tbody>
         </table>
       </div>
     </div>
 
-    <!-- Hızlı Test Fırlatıcı -->
     <div class="glass rounded-2xl p-6">
       <h2 class="text-lg font-bold text-white mb-2 flex items-center gap-2">
         <span>🚀</span> Manual Lead Test Dispatcher
@@ -266,7 +266,7 @@ app.get('/admin', (req, res) => {
           <option value="silver">Silver Tier (Channel)</option>
           <option value="gold">Gold VIP Tier (Channel + DM)</option>
         </select>
-        <button onclick="triggerTestLead()" class="bg-yellow-400 hover:bg-yellow-300 text-black font-bold py-2 rounded-xl text-sm transition">Dispatch Test Lead</button>
+        <button onclick="triggerTestLead(event)" class="bg-yellow-400 hover:bg-yellow-300 text-black font-bold py-2 rounded-xl text-sm transition">Dispatch Test Lead</button>
       </div>
       <p id="dispatch-msg" class="text-xs text-green-400 hidden"></p>
     </div>
@@ -306,7 +306,7 @@ app.get('/admin', (req, res) => {
       document.getElementById('login-modal').classList.add('hidden');
       document.getElementById('dashboard').classList.remove('hidden');
       loadStats();
-      setInterval(loadStats, 10000);
+      setInterval(loadStats, 5000); // 5 saniyede bir otomatik canli yenile
     }
 
     async function loadStats() {
@@ -337,7 +337,7 @@ app.get('/admin', (req, res) => {
               <td class="py-3 px-2 text-xs text-gray-300">\${l.parcel_name}</td>
               <td class="py-3 px-2 text-xs text-gray-400 truncate max-w-xs">\${l.message || '-'}</td>
               <td class="py-3 px-2 text-xs">
-                \${l.claimed_by ? '<span class="text-green-400 font-semibold">✅ ' + l.claimed_by + '</span>' : '<span class="text-amber-400">🟡 Pending</span>'}
+                \${l.claimed_by ? '<span class="text-emerald-400 font-bold">✅ ' + l.claimed_by + '</span>' : '<span class="text-amber-400 animate-pulse">🟡 Pending</span>'}
               </td>
             </tr>
           \`).join('');
@@ -347,7 +347,7 @@ app.get('/admin', (req, res) => {
       }
     }
 
-    async function triggerTestLead() {
+    async function triggerTestLead(event) {
       const avatar = document.getElementById('test-avatar').value;
       const tier = document.getElementById('test-tier').value;
       const btn = event.target;
@@ -386,7 +386,7 @@ app.get('/admin', (req, res) => {
 });
 
 // =========================================================================
-// API ENDPOINTS (HUD & LEAD DISPATCHER)
+// API ENDPOINTS
 // =========================================================================
 
 app.get('/api/parcels', (req, res) => {
@@ -411,33 +411,21 @@ app.post('/api/inquire', async (req, res) => {
     slurl
   } = req.body;
 
-  // Rate Limiting
-  const clientKey = avatar_key || avatar_name;
-  if (clientKey) {
-    const lastRequest = leadCooldowns.get(clientKey);
-    const now = Date.now();
-    if (lastRequest && (now - lastRequest) < 60000) {
-      const waitSeconds = Math.ceil((60000 - (now - lastRequest)) / 1000);
-      return res.status(429).json({
-        success: false,
-        message: `Please wait ${waitSeconds} seconds before submitting another inquiry!`
-      });
-    }
-    leadCooldowns.set(clientKey, now);
-  }
-
   const parcel = parcels.find(p => p.id === parseInt(parcel_id)) || parcels[0];
   const isGold = (plan.toLowerCase() === 'gold');
 
-  leadHistory.push({
+  // Yeni lead kaydı oluştur
+  const newLeadEntry = {
     avatar_name,
     avatar_key,
     plan,
     parcel_name: `${parcel.sim_name} (Lot #${parcel.lot_number})`,
     message: message || "Requested contact via HUD.",
     timestamp: new Date(),
-    claimed_by: null
-  });
+    claimed_by: null,
+    message_id: null
+  };
+  leadHistory.push(newLeadEntry);
 
   console.log(`[LEAD ALERT] [${plan.toUpperCase()}] ${avatar_name} -> ${parcel.sim_name}`);
 
@@ -481,7 +469,8 @@ app.post('/api/inquire', async (req, res) => {
       try {
         const channel = await discordClient.channels.fetch(channel_id);
         if (channel && channel.isTextBased()) {
-          await channel.send({ embeds: [leadEmbed], components: [actionRow] });
+          const sentMsg = await channel.send({ embeds: [leadEmbed], components: [actionRow] });
+          newLeadEntry.message_id = sentMsg.id; // Mesaj ID'sini bağladık!
           botSentStatus.channel = true;
         }
       } catch (err) {
