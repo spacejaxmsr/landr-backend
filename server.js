@@ -1,6 +1,13 @@
 const express = require('express');
 const cors = require('cors');
-const { Client, GatewayIntentBits, EmbedBuilder } = require('discord.js');
+const { 
+  Client, 
+  GatewayIntentBits, 
+  EmbedBuilder, 
+  ActionRowBuilder, 
+  ButtonBuilder, 
+  ButtonStyle 
+} = require('discord.js');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -24,17 +31,59 @@ discordClient.once('ready', () => {
   console.log(`🤖 Landr Discord Bot online: ${discordClient.user.tag}`);
 });
 
+// INTERACTION HANDLER: "Claim Lead" (Ben İlgileniyorum) Butonu Dinleyicisi
+discordClient.on('interactionCreate', async (interaction) => {
+  if (!interaction.isButton()) return;
+
+  if (interaction.customId === 'claim_lead') {
+    const originalEmbed = interaction.message.embeds[0];
+    if (!originalEmbed) return;
+
+    // Zaten alınmış mı kontrol et
+    const alreadyClaimed = originalEmbed.fields.some(f => f.name === '📌 Status');
+    if (alreadyClaimed) {
+      return interaction.reply({ 
+        content: '⚠️ This lead has already been claimed by another agent!', 
+        ephemeral: true 
+      });
+    }
+
+    // Embed'i yeşile çevir ve alanı güncelle
+    const updatedEmbed = EmbedBuilder.from(originalEmbed)
+      .setColor(0x00FF88) // Neon Yeşil (Alındı)
+      .addFields({ 
+        name: '📌 Status', 
+        value: `✅ **Claimed by:** <@${interaction.user.id}>`, 
+        inline: false 
+      });
+
+    // Butonları güncelle (Claim butonunu devre dışı bırak)
+    const disabledRow = new ActionRowBuilder().addComponents(
+      interaction.message.components[0].components.map(comp => {
+        if (comp.customId === 'claim_lead') {
+          return ButtonBuilder.from(comp)
+            .setLabel(`Claimed by ${interaction.user.username}`)
+            .setStyle(ButtonStyle.Success)
+            .setDisabled(true);
+        }
+        return ButtonBuilder.from(comp);
+      })
+    );
+
+    await interaction.update({ embeds: [updatedEmbed], components: [disabledRow] });
+    console.log(`[LEAD CLAIMED] Lead claimed by ${interaction.user.tag}`);
+  }
+});
+
 const DISCORD_BOT_TOKEN = process.env.DISCORD_BOT_TOKEN;
 if (DISCORD_BOT_TOKEN) {
   discordClient.login(DISCORD_BOT_TOKEN).catch(err => {
     console.error('⚠️ [DISCORD BOT LOGIN ERROR]:', err.message);
   });
-} else {
-  console.warn('⚠️ DISCORD_BOT_TOKEN environment variable is not defined!');
 }
 
 // =========================================================================
-// MOCK DATABASE (Parcels & Listings)
+// MOCK DATABASE & SPAM PROTECTION (RATE LIMITING)
 // =========================================================================
 let parcels = [
   {
@@ -51,8 +100,7 @@ let parcels = [
     discount_tag: "10% off!",
     rating_stars: 4.9,
     review_count: 38,
-    coords: { x: 128, y: 128, z: 25 },
-    banner_url: "https://i.imgur.com/example_whimsical.png"
+    coords: { x: 128, y: 128, z: 25 }
   },
   {
     id: 2,
@@ -68,12 +116,13 @@ let parcels = [
     discount_tag: "4% off!",
     rating_stars: 5.0,
     review_count: 14,
-    coords: { x: 64, y: 64, z: 22 },
-    banner_url: "https://i.imgur.com/example_brunswick.png"
+    coords: { x: 64, y: 64, z: 22 }
   }
 ];
 
 let userWishlists = {};
+// Son istek zamanları (Spam önleme havuzu: avatarKey -> timestamp)
+const leadCooldowns = new Map();
 
 // =========================================================================
 // API ENDPOINTS
@@ -83,7 +132,7 @@ let userWishlists = {};
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
-    service: 'Landr Core API & Discord Bot v1.0',
+    service: 'Landr Core API & Discord Bot v1.2',
     botOnline: discordClient.isReady(),
     timestamp: new Date()
   });
@@ -107,19 +156,33 @@ app.get('/api/parcels/:id', (req, res) => {
   res.json({ success: true, data: parcel });
 });
 
-// 4. Discord Lead Notification (Silver & Gold VIP Tiers)
+// 4. Discord Lead Notification with Interactive Buttons & Cooldown
 app.post('/api/inquire', async (req, res) => {
   const {
     avatar_name,
     avatar_key,
     parcel_id,
     message,
-    plan = 'silver',              // 'silver' or 'gold'
-    channel_id,                   // Discord Sales Channel ID
-    landlord_discord_id,          // Gold Tier: Landlord Discord User ID for DM
-    slurl,                        // In-world location link
-    webhook_url                   // Legacy Webhook fallback
+    plan = 'silver',              
+    channel_id,                   
+    landlord_discord_id,          
+    slurl
   } = req.body;
+
+  // SPAM KORUMASI (60 saniye soğuma süresi)
+  const clientKey = avatar_key || avatar_name;
+  if (clientKey) {
+    const lastRequest = leadCooldowns.get(clientKey);
+    const now = Date.now();
+    if (lastRequest && (now - lastRequest) < 60000) {
+      const waitSeconds = Math.ceil((60000 - (now - lastRequest)) / 1000);
+      return res.status(429).json({
+        success: false,
+        message: `Please wait ${waitSeconds} seconds before submitting another inquiry!`
+      });
+    }
+    leadCooldowns.set(clientKey, now);
+  }
 
   const parcel = parcels.find(p => p.id === parseInt(parcel_id)) || parcels[0];
   const isGold = (plan.toLowerCase() === 'gold');
@@ -129,10 +192,9 @@ app.post('/api/inquire', async (req, res) => {
   let botSentStatus = { channel: false, dm: false, errors: [] };
 
   if (discordClient.isReady()) {
-    const embedColor = isGold ? 0xFFD700 : 0xC0C0C0; // Gold or Silver
-    
-    // Slurl oluştur (yoksa coords'tan üret)
+    const embedColor = isGold ? 0xFFD700 : 0xC0C0C0; 
     const parcelSlurl = slurl || `http://maps.secondlife.com/secondlife/${encodeURIComponent(parcel.sim_name)}/${parcel.coords.x}/${parcel.coords.y}/${parcel.coords.z}`;
+    const profileUrl = avatar_key ? `https://my.secondlife.com/${encodeURIComponent(avatar_name.replace(' ', '.'))}` : null;
 
     const leadEmbed = new EmbedBuilder()
       .setColor(embedColor)
@@ -143,18 +205,43 @@ app.post('/api/inquire', async (req, res) => {
         { name: "📍 Region / Parcel", value: `${parcel.sim_name} (Lot #${parcel.lot_number})`, inline: true },
         { name: "📐 Size & Prims", value: `${parcel.size_sqm.toLocaleString()} m² • ${parcel.prims} Prims`, inline: true },
         { name: "💰 Weekly Rent", value: `L$ ${parcel.weekly_price.toLocaleString()} (${parcel.discount_tag || 'Standard'})`, inline: true },
-        { name: "🔗 Teleport Link", value: `[Visit Parcel in Second Life](${parcelSlurl})`, inline: true },
+        { name: "🔗 SLURL Location", value: `[Direct Teleport Link](${parcelSlurl})`, inline: true },
         { name: "📝 Resident Message", value: message || "Requested contact via Landr HUD.", inline: false }
       )
-      .setFooter({ text: "Landr Real Estate Network • Automated Lead Delivery" })
+      .setFooter({ text: "Landr Real Estate Network • Interactive Lead Management" })
       .setTimestamp();
 
-    // 1. Send to Channel (Silver & Gold)
+    // INTERAKTIF BUTONLAR (Teleport + Profil + Claim)
+    const actionRow = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setLabel('Teleport to Parcel')
+        .setURL(parcelSlurl)
+        .setStyle(ButtonStyle.Link)
+    );
+
+    if (profileUrl) {
+      actionRow.addComponents(
+        new ButtonBuilder()
+          .setLabel('View SL Profile')
+          .setURL(profileUrl)
+          .setStyle(ButtonStyle.Link)
+      );
+    }
+
+    // "Claim Lead" Butonu (Sadece kanaldaki mesaja eklenir, böylece ekip kapışmaz)
+    actionRow.addComponents(
+      new ButtonBuilder()
+        .setCustomId('claim_lead')
+        .setLabel('Claim Lead 🙋‍♂️')
+        .setStyle(ButtonStyle.Primary)
+    );
+
+    // 1. Kanala Gönder (Embed + Butonlar)
     if (channel_id) {
       try {
         const channel = await discordClient.channels.fetch(channel_id);
         if (channel && channel.isTextBased()) {
-          await channel.send({ embeds: [leadEmbed] });
+          await channel.send({ embeds: [leadEmbed], components: [actionRow] });
           botSentStatus.channel = true;
           console.log(`[DISCORD BOT] Lead sent to channel #${channel.name}`);
         }
@@ -164,14 +251,31 @@ app.post('/api/inquire', async (req, res) => {
       }
     }
 
-    // 2. Send Direct Message to Landlord (Gold VIP Tier Only)
+    // 2. Gold VIP DM Gönder
     if (isGold && landlord_discord_id) {
       try {
         const user = await discordClient.users.fetch(landlord_discord_id);
         if (user) {
+          // DM'e sadece Link butonları koyalım (DM'de birden fazla kişi olmadığı için claim butonuna gerek yok)
+          const dmRow = new ActionRowBuilder().addComponents(
+            new ButtonBuilder()
+              .setLabel('Teleport to Parcel')
+              .setURL(parcelSlurl)
+              .setStyle(ButtonStyle.Link)
+          );
+          if (profileUrl) {
+            dmRow.addComponents(
+              new ButtonBuilder()
+                .setLabel('View SL Profile')
+                .setURL(profileUrl)
+                .setStyle(ButtonStyle.Link)
+            );
+          }
+
           await user.send({
             content: `⚡ **VIP INSTANT LEAD:** **${avatar_name}** just submitted an inquiry for **${parcel.sim_name}**!`,
-            embeds: [leadEmbed]
+            embeds: [leadEmbed],
+            components: [dmRow]
           });
           botSentStatus.dm = true;
           console.log(`[DISCORD BOT DM] DM sent to ${user.tag}`);
@@ -181,17 +285,6 @@ app.post('/api/inquire', async (req, res) => {
         botSentStatus.errors.push(`DM: ${err.message}`);
       }
     }
-  }
-
-  // Legacy Webhook fallback
-  if (webhook_url && webhook_url.startsWith('https://discord.com/api/webhooks/')) {
-    try {
-      await fetch(webhook_url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: `[Legacy Webhook] New lead from: ${avatar_name}` })
-      });
-    } catch (e) {}
   }
 
   res.json({
@@ -221,7 +314,6 @@ app.post('/api/wishlist', (req, res) => {
   });
 });
 
-// Start Server
 app.listen(PORT, () => {
   console.log(`========================================`);
   console.log(`  LANDR CORE API & DISCORD BOT ONLINE!`);
