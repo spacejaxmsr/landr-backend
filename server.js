@@ -18,7 +18,7 @@ app.use(cors());
 app.use(express.json({ limit: '20kb' }));
 
 // =========================================================================
-// KALICI VERİTABANI MOTORU
+// KALICI VERİTABANI MOTORU (BAN LİSTESİ DAHİL)
 // =========================================================================
 const DB_FILE = path.join(__dirname, 'landr_database.json');
 
@@ -64,7 +64,8 @@ const initialData = {
       landlord_discord_id: null
     }
   ],
-  leadHistory: []
+  leadHistory: [],
+  blacklistedAvatars: [] // Kalıcı Ban Listesi
 };
 
 function loadData() {
@@ -81,7 +82,7 @@ function loadData() {
 
 function saveData() {
   try {
-    const payload = { subscriptions, leadHistory };
+    const payload = { subscriptions, leadHistory, blacklistedAvatars };
     fs.writeFileSync(DB_FILE, JSON.stringify(payload, null, 2), 'utf-8');
   } catch (err) {
     console.error("DB kaydetme hatası:", err.message);
@@ -91,6 +92,7 @@ function saveData() {
 const db = loadData();
 let subscriptions = db.subscriptions || initialData.subscriptions;
 let leadHistory = db.leadHistory || [];
+let blacklistedAvatars = db.blacklistedAvatars || [];
 
 // =========================================================================
 // DISCORD BOT INITIALIZATION
@@ -185,8 +187,8 @@ if (DISCORD_BOT_TOKEN) {
   });
 }
 
+// Güvenlik & Ban Kalkanı
 const requestTracker = new Map();
-const blacklistedAvatars = new Set();
 
 function securityShield(req, res, next) {
   const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
@@ -204,15 +206,25 @@ function securityShield(req, res, next) {
     return res.status(429).json({ error: "Too many requests. DDoS protection triggered." });
   }
 
-  const avatar = req.body?.avatar_name || '';
-  if (blacklistedAvatars.has(avatar.toLowerCase())) {
-    return res.status(403).json({ error: "Access denied. Avatar is blacklisted." });
+  // BAN KONTROLÜ
+  const avatar = (req.body?.avatar_name || '').toLowerCase().trim();
+  const avatarKey = (req.body?.avatar_key || '').toLowerCase().trim();
+
+  const isBanned = blacklistedAvatars.some(b => 
+    b.target.toLowerCase().trim() === avatar || 
+    (avatarKey && b.target.toLowerCase().trim() === avatarKey)
+  );
+
+  if (isBanned) {
+    console.warn(`[SECURITY BLOCKED] Blacklisted resident attempted inquiry: ${avatar}`);
+    return res.status(403).json({ error: "Access denied. Your resident account is restricted on Landr." });
   }
+
   next();
 }
 
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', service: 'Landr Core API v4.8', botOnline: discordClient.isReady() });
+  res.json({ status: 'ok', service: 'Landr Core API v5.0', botOnline: discordClient.isReady() });
 });
 
 let parcels = [
@@ -221,7 +233,7 @@ let parcels = [
 ];
 
 // =========================================================================
-// ADMIN API
+// ADMIN API (STATS, BAN, UNBAN, BROADCAST)
 // =========================================================================
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "landr195306";
 
@@ -243,6 +255,7 @@ app.get('/api/admin/stats', async (req, res) => {
     leads: [...leadHistory].reverse().slice(0, 50),
     messages: recentChatMessages,
     servers: connectedGuilds,
+    blacklist: blacklistedAvatars,
     revenue: {
       totalMRR: totalMRR,
       goldCount: activeSubs.filter(s => s.plan === 'gold').length,
@@ -253,19 +266,48 @@ app.get('/api/admin/stats', async (req, res) => {
   });
 });
 
-// LEADLERİ SİLME ENDPOINT'İ (TEKİL VEYA TOPLU SİLME)
+// BAN ATMA (YASAKLAMA)
+app.post('/api/admin/blacklist/add', (req, res) => {
+  const auth = req.headers['authorization'];
+  if (auth !== `Bearer ${ADMIN_PASSWORD}`) return res.status(401).json({ error: "Unauthorized" });
+
+  const { target, reason } = req.body;
+  if (!target) return res.status(400).json({ error: "Target name or UUID required!" });
+
+  if (!blacklistedAvatars.some(b => b.target.toLowerCase() === target.toLowerCase())) {
+    blacklistedAvatars.push({
+      id: Date.now(),
+      target: target.trim(),
+      reason: reason || 'Trolling / Spamming',
+      banned_at: new Date().toISOString()
+    });
+    saveData();
+  }
+  res.json({ success: true, blacklist: blacklistedAvatars });
+});
+
+// UNBAN (YASAĞI KALDIRMA)
+app.post('/api/admin/blacklist/remove', (req, res) => {
+  const auth = req.headers['authorization'];
+  if (auth !== `Bearer ${ADMIN_PASSWORD}`) return res.status(401).json({ error: "Unauthorized" });
+
+  const { target } = req.body;
+  blacklistedAvatars = blacklistedAvatars.filter(b => b.target.toLowerCase() !== target.toLowerCase());
+  saveData();
+  res.json({ success: true, blacklist: blacklistedAvatars });
+});
+
+// LEAD SİLME
 app.post('/api/admin/leads/delete', (req, res) => {
   const auth = req.headers['authorization'];
   if (auth !== `Bearer ${ADMIN_PASSWORD}`) return res.status(401).json({ error: "Unauthorized" });
 
-  const { ids, all } = req.body; // ids: [1, 2, 3] veya all: true
-
+  const { ids, all } = req.body;
   if (all) {
     leadHistory = [];
   } else if (Array.isArray(ids)) {
     leadHistory = leadHistory.filter(l => !ids.includes(l.id));
   }
-
   saveData();
   res.json({ success: true, totalLeads: leadHistory.length });
 });
@@ -355,7 +397,7 @@ app.post('/api/admin/broadcast', async (req, res) => {
 });
 
 // =========================================================================
-// ADMIN DASHBOARD ARAYÜZÜ (CHECKBOX & DELETE CONTROLLERLİ)
+// ADMIN DASHBOARD ARAYÜZÜ (BAN MANAGER DAHİL)
 // =========================================================================
 app.get('/admin', (req, res) => {
   res.send(`
@@ -396,12 +438,15 @@ app.get('/admin', (req, res) => {
         <span class="text-4xl">🏡</span>
         <div>
           <h1 class="text-2xl font-extrabold text-white">Landr Command Center</h1>
-          <p class="text-sm text-gray-400">Persistent Storage & Multi-Server Engine</p>
+          <p class="text-sm text-gray-400">Security Shield, Bans & Multi-Server Engine</p>
         </div>
       </div>
       <div class="flex flex-wrap items-center gap-2 sm:gap-3">
         <button onclick="toggleRevenueModal()" class="px-3.5 py-1.5 rounded-xl text-xs font-bold bg-gradient-to-r from-amber-500 to-yellow-400 text-black shadow-lg shadow-yellow-500/20 hover:scale-105 transition flex items-center gap-1.5">
           <span>👑</span> Subscriptions & Days
+        </button>
+        <button onclick="toggleBanModal()" class="px-3.5 py-1.5 rounded-xl text-xs font-bold glass text-red-300 border border-red-500/30 hover:bg-red-500/20 transition flex items-center gap-1.5">
+          <span>🚫</span> Ban Manager
         </button>
         <button onclick="toggleBroadcastModal()" class="px-3.5 py-1.5 rounded-xl text-xs font-bold glass text-amber-300 border border-amber-500/30 hover:bg-amber-500/20 transition flex items-center gap-1.5">
           <span>📢</span> Broadcast / Event
@@ -436,9 +481,9 @@ app.get('/admin', (req, res) => {
         </p>
       </div>
       <div class="glass p-5 rounded-2xl">
-        <p class="text-xs font-semibold text-gray-400 uppercase">Total Leads Captured</p>
-        <h3 id="stat-leads" class="text-2xl font-bold text-blue-400 mt-1">0</h3>
-        <p class="text-[11px] text-gray-500 mt-1">Auto-saved to disk</p>
+        <p class="text-xs font-semibold text-gray-400 uppercase">Banned Avatars</p>
+        <h3 id="stat-banned" class="text-2xl font-bold text-red-400 mt-1">0</h3>
+        <p class="text-[11px] text-gray-500 mt-1">Blocked from submitting leads</p>
       </div>
       <div class="glass p-5 rounded-2xl">
         <p class="text-xs font-semibold text-gray-400 uppercase">Bot Latency & Shield</p>
@@ -447,7 +492,7 @@ app.get('/admin', (req, res) => {
       </div>
     </div>
 
-    <!-- TERTEMİZ LEADS TABLOSU (TOPLU SİLME VE CHECKBOX ÖZELLİKLİ) -->
+    <!-- TERTEMİZ LEADS TABLOSU (TOPLU SİLME, CHECKBOX VE HIZLI BAN) -->
     <div class="glass rounded-2xl p-6 mb-8">
       <div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 mb-4">
         <div class="flex items-center gap-3">
@@ -552,7 +597,46 @@ app.get('/admin', (req, res) => {
     </div>
   </div>
 
-  <!-- 2. BROADCAST MODAL -->
+  <!-- 2. BAN MANAGER MODAL (YASAKLAMA VE GERİ AÇMA) -->
+  <div id="ban-modal" class="fixed inset-0 bg-black/80 backdrop-blur-sm hidden flex items-center justify-center p-4 z-50">
+    <div class="glass p-6 sm:p-8 rounded-3xl w-full max-w-2xl border border-red-500/30 max-h-[85vh] flex flex-col">
+      <div class="flex items-center justify-between mb-4 border-b border-white/10 pb-4">
+        <div>
+          <h2 class="text-xl font-extrabold text-white flex items-center gap-2">
+            <span class="text-red-400">🚫</span> Blacklist & Ban Manager
+          </h2>
+          <p class="text-xs text-gray-400">Block trolling avatars from submitting leads or revoke their bans anytime</p>
+        </div>
+        <button onclick="toggleBanModal()" class="text-gray-400 hover:text-white text-lg">✕</button>
+      </div>
+
+      <!-- Manuel Ban Ekle Formu -->
+      <div class="bg-white/[0.02] border border-white/10 p-3.5 rounded-xl mb-4 flex gap-2 text-xs">
+        <input type="text" id="ban-target" placeholder="Avatar Name or UUID to Ban" class="flex-1 bg-[#12161F] border border-white/10 rounded-lg px-3 py-2 text-white">
+        <button onclick="submitManualBan()" class="bg-red-500/20 hover:bg-red-500/40 text-red-300 border border-red-500/30 font-bold px-4 py-2 rounded-lg transition">
+          Ban Target
+        </button>
+      </div>
+
+      <!-- Banlılar Tablosu -->
+      <div class="flex-1 overflow-y-auto">
+        <table class="w-full text-left text-xs">
+          <thead class="uppercase text-gray-400 border-b border-white/10">
+            <tr>
+              <th class="py-2 px-2">Banned Target</th>
+              <th class="py-2 px-2">Date</th>
+              <th class="py-2 px-2 text-right">Action</th>
+            </tr>
+          </thead>
+          <tbody id="blacklist-tbody" class="divide-y divide-white/5 text-gray-300">
+            <tr><td colspan="3" class="py-6 text-center text-gray-500">No active bans recorded.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. BROADCAST MODAL -->
   <div id="broadcast-modal" class="fixed inset-0 bg-black/80 backdrop-blur-sm hidden flex items-center justify-center p-4 z-50">
     <div class="glass p-6 sm:p-8 rounded-3xl w-full max-w-xl border border-amber-500/30">
       <div class="flex items-center justify-between mb-4 border-b border-white/10 pb-4">
@@ -583,7 +667,7 @@ app.get('/admin', (req, res) => {
     </div>
   </div>
 
-  <!-- 3. MULTI-SERVER DISCORD SPY MODAL -->
+  <!-- 4. MULTI-SERVER DISCORD SPY MODAL -->
   <div id="spy-modal" class="fixed inset-0 bg-black/80 backdrop-blur-sm hidden flex items-center justify-center p-4 z-50">
     <div class="glass p-6 sm:p-8 rounded-3xl w-full max-w-3xl border border-indigo-500/30 max-h-[85vh] flex flex-col">
       <div class="flex items-center justify-between mb-4 border-b border-white/10 pb-4">
@@ -614,6 +698,7 @@ app.get('/admin', (req, res) => {
     let globalLeads = [];
     let allMessages = [];
     let selectedLeadIds = new Set();
+    let globalBlacklist = [];
 
     if (token) showDashboard();
 
@@ -641,6 +726,7 @@ app.get('/admin', (req, res) => {
     }
 
     function toggleRevenueModal() { document.getElementById('revenue-modal').classList.toggle('hidden'); }
+    function toggleBanModal() { document.getElementById('ban-modal').classList.toggle('hidden'); }
     function toggleBroadcastModal() { document.getElementById('broadcast-modal').classList.toggle('hidden'); }
     function toggleSpyModal() { document.getElementById('spy-modal').classList.toggle('hidden'); }
 
@@ -651,11 +737,12 @@ app.get('/admin', (req, res) => {
         const data = await res.json();
         globalLeads = data.leads;
         allMessages = data.messages || [];
+        globalBlacklist = data.blacklist || [];
 
         document.getElementById('stat-ping').innerText = data.ping + ' ms';
-        document.getElementById('stat-leads').innerText = data.totalLeads;
         document.getElementById('stat-mrr').innerText = 'L$ ' + data.revenue.totalMRR.toLocaleString();
         document.getElementById('stat-sub-count').innerText = data.revenue.subscribers.length + ' Estates';
+        document.getElementById('stat-banned').innerText = globalBlacklist.length;
         
         document.getElementById('stat-gold-badge').innerText = data.revenue.goldCount + ' Gold';
         document.getElementById('stat-silver-badge').innerText = data.revenue.silverCount + ' Silver';
@@ -711,7 +798,7 @@ app.get('/admin', (req, res) => {
           \`;
         }).join('');
 
-        // Leads Tablosu (Checkbox ve Çöp Kutulu)
+        // Leads Tablosu (Hızlı Ban Butonlu)
         const tbody = document.getElementById('leads-tbody');
         if (data.leads.length === 0) {
           tbody.innerHTML = '<tr><td colspan="8" class="py-6 text-center text-gray-500">No leads recorded yet.</td></tr>';
@@ -740,8 +827,11 @@ app.get('/admin', (req, res) => {
                 <td class="py-3 px-3 text-xs">
                   \${l.claimed_by ? '<span class="text-emerald-400 font-bold">✅ ' + l.claimed_by + '</span>' : '<span class="text-amber-400">🟡 Pending</span>'}
                 </td>
-                <td class="py-3 px-3 text-right">
-                  <button onclick="deleteSingleLead(\${l.id})" title="Delete this lead" class="text-gray-500 hover:text-red-400 p-1 transition">
+                <td class="py-3 px-3 text-right space-x-1">
+                  <button onclick="banAvatar('\${l.avatar_name}')" title="Ban this avatar" class="text-gray-500 hover:text-red-400 p-1 transition">
+                    🚫
+                  </button>
+                  <button onclick="deleteSingleLead(\${l.id})" title="Delete record" class="text-gray-500 hover:text-red-400 p-1 transition">
                     🗑️
                   </button>
                 </td>
@@ -750,27 +840,69 @@ app.get('/admin', (req, res) => {
           }).join('');
         }
 
+        // Ban Tablosu (Modal İçi)
+        const banTbody = document.getElementById('blacklist-tbody');
+        if (globalBlacklist.length === 0) {
+          banTbody.innerHTML = '<tr><td colspan="3" class="py-6 text-center text-gray-500">No active bans recorded.</td></tr>';
+        } else {
+          banTbody.innerHTML = globalBlacklist.map(b => \`
+            <tr class="hover:bg-white/[0.02]">
+              <td class="py-2.5 px-2 font-bold text-red-300">\${b.target}</td>
+              <td class="py-2.5 px-2 text-gray-500">\${new Date(b.banned_at).toLocaleDateString()}</td>
+              <td class="py-2.5 px-2 text-right">
+                <button onclick="unbanAvatar('\${b.target}')" class="bg-green-500/20 hover:bg-green-500/40 text-green-300 border border-green-500/30 px-3 py-1 rounded text-[11px] font-semibold transition">
+                  Unban & Restore
+                </button>
+              </td>
+            </tr>
+          \`).join('');
+        }
+
         renderChat();
       } catch (e) {}
     }
 
+    // BAN VE UNBAN İŞLEMLERİ
+    async function banAvatar(target) {
+      if (!confirm(\`Are you sure you want to PERMANENTLY BAN \${target} from Landr?\`)) return;
+      await fetch('/api/admin/blacklist/add', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+        body: JSON.stringify({ target: target })
+      });
+      alert(\`\${target} has been blacklisted!\`);
+      loadStats();
+    }
+
+    async function unbanAvatar(target) {
+      if (!confirm(\`Remove ban for \${target}?\`)) return;
+      await fetch('/api/admin/blacklist/remove', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+        body: JSON.stringify({ target: target })
+      });
+      loadStats();
+    }
+
+    async function submitManualBan() {
+      const input = document.getElementById('ban-target');
+      const val = input.value.trim();
+      if (!val) return alert('Please enter avatar name or UUID');
+      await banAvatar(val);
+      input.value = '';
+    }
+
     // CHECKBOX VE SİLME FONKSİYONLARI
     function toggleSelectLead(id) {
-      if (selectedLeadIds.has(id)) {
-        selectedLeadIds.delete(id);
-      } else {
-        selectedLeadIds.add(id);
-      }
+      if (selectedLeadIds.has(id)) selectedLeadIds.delete(id);
+      else selectedLeadIds.add(id);
       updateDeleteBtn();
     }
 
     function toggleSelectAll() {
       const isCheckAll = document.getElementById('select-all-cb').checked;
-      if (isCheckAll) {
-        globalLeads.forEach(l => selectedLeadIds.add(l.id));
-      } else {
-        selectedLeadIds.clear();
-      }
+      if (isCheckAll) globalLeads.forEach(l => selectedLeadIds.add(l.id));
+      else selectedLeadIds.clear();
       document.querySelectorAll('.lead-cb').forEach(cb => cb.checked = isCheckAll);
       updateDeleteBtn();
     }
@@ -787,7 +919,7 @@ app.get('/admin', (req, res) => {
     }
 
     async function deleteSingleLead(id) {
-      if (!confirm('Are you sure you want to delete this lead?')) return;
+      if (!confirm('Delete this lead?')) return;
       await fetch('/api/admin/leads/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
@@ -799,7 +931,7 @@ app.get('/admin', (req, res) => {
 
     async function deleteSelectedLeads() {
       if (selectedLeadIds.size === 0) return;
-      if (!confirm(\`Are you sure you want to delete \${selectedLeadIds.size} selected leads?\`)) return;
+      if (!confirm(\`Delete \${selectedLeadIds.size} selected leads?\`)) return;
 
       await fetch('/api/admin/leads/delete', {
         method: 'POST',
@@ -812,7 +944,7 @@ app.get('/admin', (req, res) => {
     }
 
     async function clearAllLeads() {
-      if (!confirm('WARNING: Are you sure you want to completely clear ALL lead history?')) return;
+      if (!confirm('Completely clear ALL lead history?')) return;
       await fetch('/api/admin/leads/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
@@ -833,7 +965,7 @@ app.get('/admin', (req, res) => {
     }
 
     async function toggleSuspend(id) {
-      if (!confirm('Are you sure you want to change this subscription status?')) return;
+      if (!confirm('Change subscription status?')) return;
       await fetch('/api/admin/subscribers/' + id + '/suspend', {
         method: 'POST',
         headers: { 'Authorization': 'Bearer ' + token }
@@ -857,22 +989,14 @@ app.get('/admin', (req, res) => {
         const stat = document.getElementById('bc-status');
         stat.innerText = '✅ ' + data.message;
         stat.classList.remove('hidden');
-        setTimeout(() => {
-          stat.classList.add('hidden');
-          toggleBroadcastModal();
-        }, 3000);
-      } else {
-        alert(data.error || 'Failed to broadcast');
-      }
+        setTimeout(() => { stat.classList.add('hidden'); toggleBroadcastModal(); }, 3000);
+      } else { alert(data.error || 'Failed to broadcast'); }
     }
 
     function renderChat() {
       const chatBox = document.getElementById('discord-chat');
       const selectedServer = document.getElementById('server-filter').value;
-
-      const filtered = selectedServer === 'ALL' 
-        ? allMessages 
-        : allMessages.filter(m => m.server_name === selectedServer);
+      const filtered = selectedServer === 'ALL' ? allMessages : allMessages.filter(m => m.server_name === selectedServer);
 
       if (filtered.length === 0) {
         chatBox.innerHTML = '<p class="text-gray-500 text-center py-8">No messages detected on this server yet.</p>';
@@ -1072,7 +1196,7 @@ app.post('/api/inquire', securityShield, async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`========================================`);
-  console.log(`  LANDR PERSISTENT SAAS ENGINE ONLINE!`);
+  console.log(`  LANDR PERSISTENT SAAS & BAN ENGINE ONLINE!`);
   console.log(`  Port: ${PORT}`);
   console.log(`========================================`);
 });
