@@ -33,7 +33,7 @@ discordClient.once('ready', () => {
 
 let leadHistory = []; // Gelen taleplerin canlı havuzu
 
-// "Claim Lead" (Ben İlgileniyorum) Butonu Dinleyicisi
+// "Claim Lead" Butonu Dinleyicisi
 discordClient.on('interactionCreate', async (interaction) => {
   if (!interaction.isButton()) return;
 
@@ -60,7 +60,6 @@ discordClient.on('interactionCreate', async (interaction) => {
         inline: false 
       });
 
-    // Butonu pasife al
     const disabledRow = new ActionRowBuilder().addComponents(
       interaction.message.components[0].components.map(comp => {
         if (comp.customId === 'claim_lead') {
@@ -75,13 +74,25 @@ discordClient.on('interactionCreate', async (interaction) => {
 
     await interaction.update({ embeds: [updatedEmbed], components: [disabledRow] });
     
-    // Panel tablosundaki son eşleşen lead'i bul ve durumunu anında güncelle!
-    const targetLead = leadHistory.find(l => l.message_id === interaction.message.id) || leadHistory[leadHistory.length - 1];
-    if (targetLead) {
-      targetLead.claimed_by = claimerName;
+    // Panel tablosundaki eşleşen lead'i BUL VE GÜNCELLE
+    // Avatar ismini Embed'deki Resident Name alanından çıkarıyoruz:
+    const residentField = originalEmbed.fields.find(f => f.name === '👤 Resident Name');
+    let extractedAvatar = '';
+    if (residentField) {
+      const match = residentField.value.match(/`([^`]+)`/);
+      if (match) extractedAvatar = match[1];
     }
 
-    console.log(`[LEAD CLAIMED] Lead claimed by ${interaction.user.tag}`);
+    const matchedLead = leadHistory.slice().reverse().find(l => 
+      (l.message_id && l.message_id === interaction.message.id) ||
+      (extractedAvatar && l.avatar_name === extractedAvatar) ||
+      (l.claimed_by === null)
+    );
+
+    if (matchedLead) {
+      matchedLead.claimed_by = claimerName;
+      console.log(`[LEAD CLAIMED IN DB] Avatar: ${matchedLead.avatar_name} -> Claimed by ${claimerName}`);
+    }
   }
 });
 
@@ -93,8 +104,17 @@ if (DISCORD_BOT_TOKEN) {
 }
 
 // =========================================================================
-// MOCK DATABASE & COOLDOWNS
+// MOCK DATABASE & HEALTH CHECK
 // =========================================================================
+app.get('/api/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'Landr Core API & Discord Bot v1.3',
+    botOnline: discordClient.isReady(),
+    timestamp: new Date()
+  });
+});
+
 let parcels = [
   {
     id: 1,
@@ -130,11 +150,8 @@ let parcels = [
   }
 ];
 
-const leadCooldowns = new Map();
-let userWishlists = {};
-
 // =========================================================================
-// ADMIN DASHBOARD (ŞİFREN: landr195306)
+// ADMIN DASHBOARD
 // =========================================================================
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "landr195306";
 
@@ -306,7 +323,7 @@ app.get('/admin', (req, res) => {
       document.getElementById('login-modal').classList.add('hidden');
       document.getElementById('dashboard').classList.remove('hidden');
       loadStats();
-      setInterval(loadStats, 5000); // 5 saniyede bir otomatik canli yenile
+      setInterval(loadStats, 4000);
     }
 
     async function loadStats() {
@@ -414,7 +431,6 @@ app.post('/api/inquire', async (req, res) => {
   const parcel = parcels.find(p => p.id === parseInt(parcel_id)) || parcels[0];
   const isGold = (plan.toLowerCase() === 'gold');
 
-  // Yeni lead kaydı oluştur
   const newLeadEntry = {
     avatar_name,
     avatar_key,
@@ -470,7 +486,7 @@ app.post('/api/inquire', async (req, res) => {
         const channel = await discordClient.channels.fetch(channel_id);
         if (channel && channel.isTextBased()) {
           const sentMsg = await channel.send({ embeds: [leadEmbed], components: [actionRow] });
-          newLeadEntry.message_id = sentMsg.id; // Mesaj ID'sini bağladık!
+          newLeadEntry.message_id = sentMsg.id;
           botSentStatus.channel = true;
         }
       } catch (err) {
